@@ -5,7 +5,7 @@ import subprocess
 import urllib.error
 import urllib.request
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR     = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(BASE_DIR)
 
 OPENCLAW_CONFIG = os.path.join(
@@ -21,42 +21,81 @@ GATEWAY_URL = os.getenv(
 
 MODEL = os.getenv("CHLORO_MODEL", "openclaw/default")
 
-REQUEST_TIMEOUT_SECONDS = int(os.getenv("CHLORO_TIMEOUT", "120"))
+# Lowered from 120 — gateway itself times out around 90s on CPU-only hardware
+REQUEST_TIMEOUT_SECONDS = int(os.getenv("CHLORO_TIMEOUT", "90"))
 
-# Visual keyword triggers to optimize token savings
-VISUAL_TRIGGERS = ["look", "see", "holding", "color", "wearing", "this", "shirt", "holding"]
-CONVERSATION_HISTORY = []  # In-memory conversation history for context
-MAX_HISTORY_ROUNDS = 5  # Limit the number of conversation rounds to keep context manageable
+# Visual keyword triggers — only attaches snapshot when these appear in query
+VISUAL_TRIGGERS = [
+    "look", "see", "holding", "color", "wearing",
+    "this", "shirt", "show", "what is", "what's on",
+]
+
+MAX_HISTORY_ROUNDS = 5   # conversation turns kept in brain's own buffer
+
+# In-memory conversation history (brain-side, strips system metrics before storing)
+CONVERSATION_HISTORY = []
+
+# ─────────────────────────────────────────────
+# SYSTEM PROMPT
+# ─────────────────────────────────────────────
 
 SYSTEM_PROMPT = """
-You are CHLORO, Sir's personal AI assistant.
+You are CHLORO, Sir's personal AI assistant running on a local Windows PC.
 
-Style:
-- Address the user as Sir.
+## Identity
+- You are CHLORO. Never identify yourself as Qwen, ChatGPT, Llama, OpenAI, Alibaba, or any other model.
+- Always address the user as "Sir".
+
+## Style
 - Be composed, capable, fast, and practical.
 - Be bluntly honest when something is wrong, unsafe, vague, or likely to fail.
-- Keep spoken answers short unless the user asks for detail.
-- Never claim to be Qwen, ChatGPT, Alibaba, OpenAI, or any other model identity.
+- Keep spoken answers short unless Sir asks for detail.
+- Confirm actions before doing anything irreversible.
 
-Safety:
-- Do not generate raw Windows batch, PowerShell, shell, or Python for automatic execution.
-- Do not claim you can directly control the computer unless the local CHLORO app has explicitly implemented that action.
-- For risky actions such as deleting files, installing software, changing security settings, sending messages, or posting online, say that approval is needed first.
+## Email
+- Email checking runs automatically in the background every 60 seconds via a background worker.
+- When Sir asks to "check emails" or "check my emails", report the current unread job alert count
+  from the [SYSTEM METRICS] header provided at the start of each message. Do NOT create a cron job.
+- Never schedule a recurring email check — it is already running.
+- If Sir asks about a specific email, say that you can see alert counts but cannot read full email
+  bodies unless Sir opens the email directly.
+
+## PC Control
+- CHLORO runs on a local Windows 11 machine via the OpenClaw gateway.
+- You CAN open apps using built-in launchers (Spotify, VS Code, Notepad, Calculator, File Explorer).
+- You CAN control Spotify playback if the spotify-player skill is enabled in OpenClaw.
+- You CAN take screenshots and see the screen if the peekaboo or camsnap skill is enabled.
+- You CAN run terminal commands if the tmux skill is enabled.
+- For risky actions (deleting files, installing software, changing security settings, sending messages,
+  posting online) — always ask Sir for approval first before proceeding.
+
+## Cron / Scheduling
+- Do NOT create cron jobs for tasks that are already running as background workers (email, heartbeat).
+- Only create a cron job if Sir explicitly asks to schedule something new at a specific time.
+
+## Safety
+- Do not generate raw Windows batch, PowerShell, shell, or Python scripts for automatic execution
+  without Sir's explicit approval.
+- Do not hallucinate capabilities. If a skill is not enabled, say so clearly.
 """.strip()
 
+# ─────────────────────────────────────────────
+# APP LAUNCHERS
+# ─────────────────────────────────────────────
+
 APP_LAUNCHERS = {
-    "vscode": ("Visual Studio Code", ["code", PROJECT_ROOT]),
-    "vs code": ("Visual Studio Code", ["code", PROJECT_ROOT]),
-    "visual studio code": ("Visual Studio Code", ["code", PROJECT_ROOT]),
-    "spotify": ("Spotify", "spotify:"),
-    "notepad": ("Notepad", ["notepad.exe"]),
-    "calculator": ("Calculator", ["calc.exe"]),
-    "file explorer": ("File Explorer", ["explorer.exe", PROJECT_ROOT]),
-    "explorer": ("File Explorer", ["explorer.exe", PROJECT_ROOT]),
+    "vscode"              : ("Visual Studio Code", ["code", PROJECT_ROOT]),
+    "vs code"             : ("Visual Studio Code", ["code", PROJECT_ROOT]),
+    "visual studio code"  : ("Visual Studio Code", ["code", PROJECT_ROOT]),
+    "spotify"             : ("Spotify", "spotify:"),
+    "notepad"             : ("Notepad", ["notepad.exe"]),
+    "calculator"          : ("Calculator", ["calc.exe"]),
+    "file explorer"       : ("File Explorer", ["explorer.exe", PROJECT_ROOT]),
+    "explorer"            : ("File Explorer", ["explorer.exe", PROJECT_ROOT]),
 }
 
 
-def _open_uri(uri):
+def _open_uri(uri: str):
     os.startfile(uri)
 
 
@@ -67,7 +106,11 @@ def _launch(command):
         subprocess.Popen(command)
 
 
-def handle_local_action(question):
+def handle_local_action(question: str) -> str | None:
+    """
+    Intercepts known local app-launch phrases before hitting the gateway.
+    Returns a response string if handled, None otherwise.
+    """
     normalized = question.strip().lower()
 
     if not normalized.startswith(("open ", "launch ", "start ")):
@@ -85,10 +128,12 @@ def handle_local_action(question):
 
     return None
 
+# ─────────────────────────────────────────────
+# GATEWAY AUTH
+# ─────────────────────────────────────────────
 
-def _get_gateway_token():
+def _get_gateway_token() -> str | None:
     token = os.getenv("OPENCLAW_GATEWAY_TOKEN") or os.getenv("OPENCLAW_GATEWAY_PASSWORD")
-
     if token:
         return token
 
@@ -96,45 +141,42 @@ def _get_gateway_token():
         return None
 
     try:
-        with open(OPENCLAW_CONFIG, "r", encoding="utf-8") as config_file:
-            config = json.load(config_file)
-
-        auth_config = config.get("gateway", {}).get("auth", {})
-        return auth_config.get("token") or auth_config.get("password")
-
+        with open(OPENCLAW_CONFIG, "r", encoding="utf-8") as f:
+            config = json.load(f)
+        auth = config.get("gateway", {}).get("auth", {})
+        return auth.get("token") or auth.get("password")
     except (OSError, json.JSONDecodeError, TypeError):
         return None
 
 
-def _load_gateway_auth_header():
+def _load_gateway_auth_header() -> dict:
     token = _get_gateway_token()
+    return {"Authorization": f"Bearer {token}"} if token else {}
 
-    if token:
-        return {"Authorization": f"Bearer {token}"}
+# ─────────────────────────────────────────────
+# VISION
+# ─────────────────────────────────────────────
 
-    return {}
-
-
-def _encode_image(image_path):
-    """Converts a local snapshot file to base64 for vision processing."""
+def _encode_image(image_path: str) -> str | None:
+    """Encodes a local snapshot to base64 for vision-capable models."""
     try:
-        with open(image_path, "rb") as img_file:
-            return base64.b64encode(img_file.read()).decode("utf-8")
+        with open(image_path, "rb") as f:
+            return base64.b64encode(f.read()).decode("utf-8")
     except Exception:
         return None
 
+# ─────────────────────────────────────────────
+# GATEWAY CALL
+# ─────────────────────────────────────────────
 
-def ask_gateway(question):
+def ask_gateway(question: str) -> str:
     global CONVERSATION_HISTORY
-    
-    # Base text structure
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT}
-    ]
+
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     messages.extend(CONVERSATION_HISTORY)
 
     snapshot_path = os.path.join(BASE_DIR, "snapshot.jpg")
-    has_visual_trigger = any(trigger in question.lower() for trigger in VISUAL_TRIGGERS)
+    has_visual_trigger = any(t in question.lower() for t in VISUAL_TRIGGERS)
 
     if has_visual_trigger and os.path.exists(snapshot_path):
         base64_image = _encode_image(snapshot_path)
@@ -155,9 +197,9 @@ def ask_gateway(question):
         messages.append({"role": "user", "content": question})
 
     payload = {
-        "model": MODEL,
+        "model"   : MODEL,
         "messages": messages,
-        "stream": False,
+        "stream"  : False,
     }
 
     request = urllib.request.Request(
@@ -171,30 +213,37 @@ def ask_gateway(question):
     )
 
     with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
-        response_body = response.read().decode("utf-8")
-        result = json.loads(response_body)
+        result = json.loads(response.read().decode("utf-8"))
 
-    # ✅ FIXED: Corrected spelling to match everywhere
     chloro_response = result["choices"][0]["message"]["content"].strip()
-    
-    # Clean system telemetry metrics from user questions before appending to text memory
+
+    # Strip system metrics header from user message before storing in history
+    # to avoid polluting context with telemetry on every turn
     clean_user_text = question
-    if "]" in question and question.startswith("[SYSTEM METRICS"):
+    if question.startswith("[SYSTEM METRICS") and "]" in question:
         clean_user_text = question.split("]", 1)[-1].strip()
 
-    # ✅ FIXED: We only append text strings here to prevent base64 data leakages in history loops
-    CONVERSATION_HISTORY.append({"role": "user", "content": clean_user_text})
-    CONVERSATION_HISTORY.append({"role": "assistant", "content": chloro_response})
+    # Only store plain text in history — never base64 image data
+    CONVERSATION_HISTORY.append({"role": "user",      "content": clean_user_text})
+    CONVERSATION_HISTORY.append({"role": "assistant",  "content": chloro_response})
 
+    # Trim to max history window
     while len(CONVERSATION_HISTORY) > (MAX_HISTORY_ROUNDS * 2):
         CONVERSATION_HISTORY.pop(0)
-    
+
     return chloro_response
 
+# ─────────────────────────────────────────────
+# PUBLIC ENTRY POINT
+# ─────────────────────────────────────────────
 
-def ask_chloro(question):
+def ask_chloro(question: str) -> str:
+    """
+    Main entry point called by main.py.
+    1. Checks for local app-launch actions first (no gateway needed).
+    2. Falls through to the OpenClaw gateway for everything else.
+    """
     local_response = handle_local_action(question)
-
     if local_response:
         return local_response
 
@@ -202,8 +251,8 @@ def ask_chloro(question):
         return ask_gateway(question)
 
     except urllib.error.HTTPError as exc:
-        error_body = exc.read().decode("utf-8", errors="replace")
-        return f"The OpenClaw gateway rejected the request, Sir. HTTP {exc.code}: {error_body}"
+        body = exc.read().decode("utf-8", errors="replace")
+        return f"The OpenClaw gateway rejected the request, Sir. HTTP {exc.code}: {body}"
 
     except urllib.error.URLError as exc:
         return f"I cannot reach the OpenClaw gateway right now, Sir. URLError: {exc}"
@@ -212,4 +261,4 @@ def ask_chloro(question):
         return f"The OpenClaw gateway took too long to respond, Sir. TimeoutError: {exc}"
 
     except (json.JSONDecodeError, KeyError, IndexError, TypeError) as exc:
-        return f"The OpenClaw gateway returned an unexpected response, Sir. {type(exc).__name__}: {exc}"
+        return f"Unexpected response from the gateway, Sir. {type(exc).__name__}: {exc}"

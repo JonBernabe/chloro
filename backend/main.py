@@ -13,7 +13,7 @@ from brain import ask_chloro
 from ears import listen
 from voice import speak
 from eye import vision
-from google_agent import get_google_services, check_job_emails
+from google_agent import get_google_services, check_job_emails, check_sheet_status
 
 # ─────────────────────────────────────────────
 # CONSTANTS
@@ -21,7 +21,7 @@ from google_agent import get_google_services, check_job_emails
 
 CHLORO_UI_TITLE         = "CHLORO"
 TARGET_SPREADSHEET_ID   = "1sqI20dH8f9WoM2XpmUNeVB3DjSCotP26XtNy98B0lSw"
-EMAIL_POLL_INTERVAL     = 60        # seconds between Gmail scans
+EMAIL_POLL_INTERVAL     = 60        # seconds between Gmail + Sheets sync
 MAX_HISTORY_TURNS       = 10        # conversation turns kept in RAM buffer
 AI_MAX_RETRIES          = 3         # retry attempts on ask_chloro failure
 AI_RETRY_DELAY          = 1.5       # seconds between retries
@@ -35,6 +35,7 @@ COMMAND_MAP = {
     "mute"          : "mute",       # silence voice output
     "unmute"        : "unmute",     # restore voice output
     "help"          : "help",       # list commands
+    "job status"    : "jobs",       # speak live job application summary
 }
 
 # ─────────────────────────────────────────────
@@ -62,20 +63,22 @@ input_ready_event = threading.Event()
 shutdown_event    = threading.Event()
 state_lock        = threading.Lock()
 
-muted = False  # toggled by "mute" / "unmute" commands
+muted = False
 
-# Conversation history: list of {"role": "user"|"assistant", "content": str}
 conversation_history = deque(maxlen=MAX_HISTORY_TURNS * 2)
 
 system_state = {
-    "unread_job_alerts" : 0,
-    "active_interviews" : [
-        "Junior Full Stack Developer at Mayan Solutions",
-        "Consultant, Associate - US Shift at Infor",
-    ],
-    "pending_follow_ups" : 0,
+    "unread_job_alerts"  : 0,
+    # Live data from Google Sheets — no longer hardcoded
+    "active_interviews"  : [],
+    "pending_followup"   : 0,
+    "applied"            : 0,
+    "offers"             : [],
+    "rejected"           : 0,
+    "total_applications" : 0,
+    "all_applications"   : [],   # full list: [{company, position, status}]
     "last_sync_time"     : "Never",
-    "last_vision_frame"  : None,    # populated by vision thread if available
+    "last_vision_frame"  : None,
 }
 
 # ─────────────────────────────────────────────
@@ -85,17 +88,14 @@ system_state = {
 def terminate_chloro_system(reason: str = "user command"):
     log.info(f"Shutdown initiated — reason: {reason}")
     shutdown_event.set()
-
     _safe_speak("Shutting down. Goodbye!")
-    time.sleep(1.5)  # let voice finish
-
+    time.sleep(1.5)
     try:
         hwnd = win32gui.FindWindow(None, CHLORO_UI_TITLE)
         if hwnd:
             win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
     except Exception as e:
         log.warning(f"UI close warning: {e}")
-
     log.info("Chloro terminated cleanly.")
     sys.exit(0)
 
@@ -109,11 +109,11 @@ signal.signal(signal.SIGINT,  _signal_handler)
 signal.signal(signal.SIGTERM, _signal_handler)
 
 # ─────────────────────────────────────────────
-# VOICE WORKER (non-blocking)
+# VOICE WORKER
 # ─────────────────────────────────────────────
 
 def voice_worker():
-    """Dedicated thread that drains the speak queue so voice never blocks the main loop."""
+    """Dedicated thread draining the speak queue — never blocks the main loop."""
     while not shutdown_event.is_set():
         try:
             text = speak_queue.get(timeout=0.5)
@@ -127,7 +127,7 @@ def voice_worker():
 
 
 def _safe_speak(text: str):
-    """Non-blocking enqueue. Drops if queue is full to avoid pileup."""
+    """Non-blocking enqueue. Drops silently if queue is full."""
     try:
         speak_queue.put_nowait(text)
     except queue.Full:
@@ -138,7 +138,6 @@ def _safe_speak(text: str):
 # ─────────────────────────────────────────────
 
 def console_input_thread():
-    """Captures keyboard input and signals the main loop instantly."""
     while not shutdown_event.is_set():
         try:
             user_text = input().strip()
@@ -152,11 +151,14 @@ def console_input_thread():
             break
 
 # ─────────────────────────────────────────────
-# EMAIL MONITOR WORKER
+# BACKGROUND SYNC WORKER (Gmail + Sheets)
 # ─────────────────────────────────────────────
 
 def email_monitor_worker():
-    """Background Gmail scanner — updates system state every 60 seconds."""
+    """
+    Background worker — syncs Gmail alerts AND Google Sheets job data every 60s.
+    Replaces hardcoded active_interviews with live sheet data.
+    """
     log.info("Launching background Google Mail & Sheets agent...")
 
     try:
@@ -167,17 +169,36 @@ def email_monitor_worker():
 
     while not shutdown_event.is_set():
         try:
+            # ── Gmail scan ──────────────────────────
             notifications = check_job_emails(gmail_srv)
 
-            with state_lock:
-                system_state["unread_job_alerts"] = len(notifications)
-                system_state["last_sync_time"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            # ── Sheets scan ─────────────────────────
+            sheet_data = check_sheet_status(sheets_srv)
 
+            with state_lock:
+                system_state["unread_job_alerts"]  = len(notifications)
+                system_state["active_interviews"]  = sheet_data["interviewing"]
+                system_state["pending_followup"]   = sheet_data["pending_followup"]
+                system_state["applied"]            = sheet_data["applied"]
+                system_state["offers"]             = sheet_data["offers"]
+                system_state["rejected"]           = sheet_data["rejected"]
+                system_state["total_applications"] = sheet_data["total"]
+                system_state["all_applications"]   = sheet_data["all_rows"]
+                system_state["last_sync_time"]     = time.strftime("%Y-%m-%d %H:%M:%S")
+
+            log.info(
+                f"Sync complete — "
+                f"{len(notifications)} email alert(s), "
+                f"{sheet_data['total']} applications tracked, "
+                f"{len(sheet_data['interviewing'])} interviewing."
+            )
+
+            # Announce new email alerts only when not mid-conversation
             for alert in notifications:
-                sender = alert.get("sender", "Unknown Sender")
-                announcement = f"Notice. You received a job alert from {sender}."
+                sender       = alert.get("sender", "Unknown Sender")
+                subject      = alert.get("subject", "No Subject")
+                announcement = f"Notice Sir. You have a job alert from {sender} regarding: {subject}."
                 log.info(f"[EMAIL ALERT]: {announcement}")
-                # Only announce if not currently mid-conversation
                 if text_input_queue.empty():
                     _safe_speak(announcement)
 
@@ -187,19 +208,16 @@ def email_monitor_worker():
         shutdown_event.wait(timeout=EMAIL_POLL_INTERVAL)
 
 # ─────────────────────────────────────────────
-# AI CALL WITH RETRY
+# AI CALL WITH RETRY + HISTORY
 # ─────────────────────────────────────────────
 
 def ask_with_retry(query: str) -> str:
-    """
-    Calls ask_chloro with conversation history injected.
-    Retries up to AI_MAX_RETRIES times on failure.
-    """
+    """Calls ask_chloro with conversation history injected. Retries on failure."""
     history_text = ""
     if conversation_history:
         lines = []
         for turn in conversation_history:
-            role  = "You" if turn["role"] == "user" else "Chloro"
+            role = "You" if turn["role"] == "user" else "Chloro"
             lines.append(f"{role}: {turn['content']}")
         history_text = "\n".join(lines) + "\n"
 
@@ -223,29 +241,66 @@ def ask_with_retry(query: str) -> str:
 # ─────────────────────────────────────────────
 
 def handle_command(cmd: str) -> bool:
-    """
-    Handles built-in commands. Returns True if handled, False if not a command.
-    """
+    """Handles built-in commands. Returns True if handled, False if not a command."""
     global muted
     cmd_lower = cmd.lower().strip()
+    matched   = COMMAND_MAP.get(cmd_lower)
 
-    matched = COMMAND_MAP.get(cmd_lower)
     if not matched:
         return False
 
     if matched == "status":
         with state_lock:
             s = system_state
+        interviews = ', '.join(s['active_interviews']) if s['active_interviews'] else 'None'
         status_msg = (
             f"System Status:\n"
-            f"  Unread job alerts : {s['unread_job_alerts']}\n"
-            f"  Active interviews : {', '.join(s['active_interviews'])}\n"
-            f"  Last sync         : {s['last_sync_time']}\n"
-            f"  Voice             : {'muted' if muted else 'active'}\n"
-            f"  History turns     : {len(conversation_history) // 2}"
+            f"  Unread job alerts    : {s['unread_job_alerts']}\n"
+            f"  Total applications   : {s['total_applications']}\n"
+            f"  Interviewing         : {interviews}\n"
+            f"  Pending follow-up    : {s['pending_followup']}\n"
+            f"  Applied              : {s['applied']}\n"
+            f"  Offers               : {len(s['offers'])}\n"
+            f"  Rejected             : {s['rejected']}\n"
+            f"  Last sync            : {s['last_sync_time']}\n"
+            f"  Voice                : {'muted' if muted else 'active'}\n"
+            f"  History turns        : {len(conversation_history) // 2}"
         )
         print(status_msg)
-        _safe_speak(f"You have {s['unread_job_alerts']} unread job alerts. Last synced at {s['last_sync_time']}.")
+        _safe_speak(
+            f"You have {s['unread_job_alerts']} unread job alerts "
+            f"and {len(s['active_interviews'])} active interview tracks. "
+            f"Last synced at {s['last_sync_time']}."
+        )
+
+    elif matched == "jobs":
+        with state_lock:
+            s = system_state
+        print("\n── JOB APPLICATION SUMMARY ──────────────────")
+        print(f"  Total tracked  : {s['total_applications']}")
+        print(f"  Applied        : {s['applied']}")
+        print(f"  Interviewing   : {len(s['active_interviews'])}")
+        for i in s['active_interviews']:
+            print(f"    → {i}")
+        print(f"  Offers         : {len(s['offers'])}")
+        for o in s['offers']:
+            print(f"    → {o}")
+        print(f"  Pending follow : {s['pending_followup']}")
+        print(f"  Rejected       : {s['rejected']}")
+        print("─────────────────────────────────────────────\n")
+
+        if s['active_interviews']:
+            interview_list = ", ".join(s['active_interviews'])
+            _safe_speak(
+                f"Sir, you currently have {len(s['active_interviews'])} active interview "
+                f"tracks: {interview_list}. "
+                f"Total applications tracked: {s['total_applications']}."
+            )
+        else:
+            _safe_speak(
+                f"Sir, no active interviews logged at this time. "
+                f"Total applications tracked: {s['total_applications']}."
+            )
 
     elif matched == "clear":
         conversation_history.clear()
@@ -265,7 +320,8 @@ def handle_command(cmd: str) -> bool:
         help_text = (
             "Available commands:\n"
             + "\n".join(f"  {k:<20} — {v}" for k, v in {
-                "status"        : "Show system metrics",
+                "status"        : "Show full system metrics",
+                "job status"    : "Speak live job application summary",
                 "clear history" : "Wipe conversation buffer",
                 "mute"          : "Silence voice output",
                 "unmute"        : "Restore voice output",
@@ -293,16 +349,29 @@ def greeting():
     _safe_speak(msg)
 
 # ─────────────────────────────────────────────
-# BUILD CONTEXT HEADER (lightweight, only key metrics)
+# CONTEXT HEADER — injected into every AI query
 # ─────────────────────────────────────────────
 
 def build_context_header() -> str:
+    """
+    Builds a lightweight system metrics header injected at the front of every
+    AI query so Chloro always knows your current job application state.
+    """
     with state_lock:
         s = system_state
+
+    interviews = ", ".join(s["active_interviews"]) if s["active_interviews"] else "None"
+    offers     = ", ".join(s["offers"])            if s["offers"]            else "None"
+
     return (
         f"[SYSTEM METRICS — "
         f"Unread Job Emails: {s['unread_job_alerts']}, "
-        f"Active Interviews: {', '.join(s['active_interviews'])}, "
+        f"Total Applications: {s['total_applications']}, "
+        f"Interviewing: {interviews}, "
+        f"Offers: {offers}, "
+        f"Pending Follow-Up: {s['pending_followup']}, "
+        f"Applied: {s['applied']}, "
+        f"Rejected: {s['rejected']}, "
         f"Last Sync: {s['last_sync_time']}]\n"
     )
 
@@ -316,12 +385,11 @@ def main():
     print("=" * 50)
     print("[SYSTEM]: Microphone streaming active...")
     print("[SYSTEM]: Console keyboard tracking active...")
-    print("[SYSTEM]: Gmail background scanner running...")
+    print("[SYSTEM]: Gmail + Sheets background scanner running...")
     print("[SYSTEM]: Voice worker active...")
     print("Type 'help' for available commands.")
     print("Speak naturally OR type below at any time.\n")
 
-    # ── Spawn background threads ──────────────────
     threading.Thread(target=console_input_thread, daemon=True).start()
     threading.Thread(target=email_monitor_worker,  daemon=True).start()
     threading.Thread(target=voice_worker,           daemon=True).start()
@@ -329,7 +397,6 @@ def main():
 
     greeting()
 
-    # ── Main event loop ───────────────────────────
     while not shutdown_event.is_set():
         input_ready_event.wait(timeout=1)
         query = None
@@ -360,26 +427,22 @@ def main():
 
         query_lower = query.lower()
 
-        # ── Exit keywords ─────────────────────────
         if query_lower in EXIT_KEYWORDS:
             terminate_chloro_system(reason=f'keyword "{query}"')
             break
 
-        # ── Built-in commands ─────────────────────
         if handle_command(query):
             continue
 
-        # ── AI response ───────────────────────────
+        # Build context header with live job data and send to AI
         context_header = build_context_header()
-        full_query = context_header + query
+        full_query     = context_header + query
 
         conversation_history.append({"role": "user", "content": query})
 
         try:
             ai_response = ask_with_retry(full_query)
-
             conversation_history.append({"role": "assistant", "content": ai_response})
-
             print(f"\nCHLORO: {ai_response}")
             _safe_speak(ai_response)
 
