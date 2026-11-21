@@ -46,6 +46,9 @@ class ModelCase(unittest.TestCase):
         self.live_info = patch.object(brain, "live_info", return_value="").start()
         self.news_answer = patch.object(brain, "news_answer", return_value=None).start()
         self.media_answer = patch.object(brain, "media_answer", return_value=None).start()  # test_media covers it
+        # test_memory covers these; stubbed so tests never read or write your real chats
+        self.memory_answer = patch.object(brain, "memory_answer", return_value=None).start()
+        self.memory_context = patch.object(brain, "memory_context", return_value="").start()
         self.addCleanup(patch.stopall)
 
     def sent(self):
@@ -85,6 +88,22 @@ class TestRequest(ModelCase):
         self.live_info.assert_called_once_with("what's the weather?")
         self.assertEqual(self.sent()["messages"][-1]["content"],
                          "[SYSTEM METRICS]\n[LIVE INFO, fetched just now]\nWeather in Manila. Now: rain\nwhat's the weather?")
+
+    def test_memory_rides_along_and_skips_the_live_turns(self):
+        self.use_server()
+        self.memory_context.return_value = '[MEMORY]\n- Sir said: "my dog is Max"\n'
+        history = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "Hello, Sir."}]
+        brain.ask_chloro("what's my dog's name?", history=history, context="[SYSTEM METRICS]\n")
+
+        self.memory_context.assert_called_once_with("what's my dog's name?", 1)
+        self.assertEqual(self.sent()["messages"][-1]["content"],
+                         '[SYSTEM METRICS]\n[MEMORY]\n- Sir said: "my dog is Max"\nwhat\'s my dog\'s name?')
+
+    def test_remember_is_handled_without_the_model(self):
+        self.use_server()
+        self.memory_answer.return_value = "I'll remember that, Sir."
+        self.assertEqual(brain.ask_chloro("remember to start the oven"), "I'll remember that, Sir.")
+        self.assertEqual(self.requests, [])
 
     def test_news_is_read_without_the_model(self):
         self.use_server()

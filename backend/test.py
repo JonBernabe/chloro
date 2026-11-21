@@ -24,6 +24,7 @@ sys.modules["voice"]         = MagicMock()
 sys.modules["eye"]           = MagicMock()
 sys.modules["google_agent"]  = MagicMock()
 sys.modules["ui_linker"]     = MagicMock()
+sys.modules["memory"]        = MagicMock()  # keeps tests away from your real saved chats
 
 
 class FakeChloroError(Exception):
@@ -87,6 +88,28 @@ class TestSafeSpeak(unittest.TestCase):
         M._safe_speak("second")
         self.assertEqual(M.speak_queue.get_nowait(), "first")
         self.assertEqual(M.speak_queue.get_nowait(), "second")
+
+
+class TestHudLink(unittest.TestCase):
+    def setUp(self):
+        reset_state()
+
+    def test_everything_chloro_says_shows_in_the_hud(self):
+        with patch.object(M, "show_chat") as show:
+            M._safe_speak("Good evening Sir!")
+        show.assert_called_once_with("chloro", "Good evening Sir!")
+
+    def test_hud_typing_is_queued_like_console_typing(self):
+        M.input_ready_event.clear()
+        M.queue_typed_input("open spotify")
+        self.assertEqual(M.text_input_queue.get_nowait(), "open spotify")
+        self.assertTrue(M.input_ready_event.is_set())
+
+    def test_shutdown_closes_the_hud(self):
+        with patch.object(M, "close_hud") as close, patch.object(M.time, "sleep"), \
+                patch.object(M.sys, "exit"):
+            M.terminate_chloro_system("test")
+        close.assert_called_once()
 
 
 class TestVoiceWorker(unittest.TestCase):

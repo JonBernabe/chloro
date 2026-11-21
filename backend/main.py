@@ -5,8 +5,6 @@ import signal
 import threading
 import queue
 import logging
-import win32gui
-import win32con
 from datetime import datetime
 from collections import deque
 from brain import ask_chloro, ChloroError
@@ -14,18 +12,19 @@ from ears import listen, set_speaking
 from voice import speak
 from eye import vision
 from google_agent import get_google_services, check_job_emails, check_sheet_status
-from ui_linker import set_chloro_ui_state
+from ui_linker import set_chloro_ui_state, show_chat, close_hud, listen_for_typing
+from remote import PORT as REMOTE_PORT, start_remote
+from memory import recent_turns, save_turn
 
 # ─────────────────────────────────────────────
 # CONSTANTS
 # ─────────────────────────────────────────────
 
-CHLORO_UI_TITLE         = "CHLORO"
 EMAIL_POLL_INTERVAL     = 60        # seconds between Gmail + Sheets sync
 MAX_HISTORY_TURNS       = 10        # conversation turns kept in RAM buffer
 SPEAK_QUEUE_MAXSIZE     = 5         # max queued voice lines before dropping
 
-EXIT_KEYWORDS = {"exit", "quit", "goodbye", "shutdown", "stop"}
+EXIT_KEYWORDS = {"exit", "quit", "goodbye", "shutdown", "stop","kill", "terminate", "close", "bye", "farewell"}
 
 COMMAND_MAP = {
     "status"        : "status",     # print system state
@@ -63,7 +62,8 @@ state_lock        = threading.Lock()
 
 muted = False
 
-conversation_history = deque(maxlen=MAX_HISTORY_TURNS * 2)
+# Starts from the last saved chats, so Chloro picks up where it left off after a restart
+conversation_history = deque(recent_turns(MAX_HISTORY_TURNS), maxlen=MAX_HISTORY_TURNS * 2)
 
 system_state = {
     "unread_job_alerts"  : 0,
@@ -87,12 +87,7 @@ def terminate_chloro_system(reason: str = "user command"):
     shutdown_event.set()
     _safe_speak("Shutting down. Goodbye!")
     time.sleep(1.5)
-    try:
-        hwnd = win32gui.FindWindow(None, CHLORO_UI_TITLE)
-        if hwnd:
-            win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
-    except Exception as e:
-        log.warning(f"UI close warning: {e}")
+    close_hud()
     log.info("Chloro terminated cleanly.")
     sys.exit(0)
 
@@ -131,6 +126,7 @@ def voice_worker():
 
 def _safe_speak(text: str):
     """Non-blocking enqueue. Drops silently if queue is full."""
+    show_chat("chloro", text)  # everything Chloro says also appears in the HUD's chat, even when muted
     try:
         speak_queue.put_nowait(text)
     except queue.Full:
@@ -140,13 +136,18 @@ def _safe_speak(text: str):
 # KEYBOARD INPUT THREAD
 # ─────────────────────────────────────────────
 
+def queue_typed_input(text: str):
+    """Typing in the console or in the HUD's chat box is handled the same way."""
+    text_input_queue.put(text)
+    input_ready_event.set()
+
+
 def console_input_thread():
     while not shutdown_event.is_set():
         try:
             user_text = input().strip()
             if user_text:
-                text_input_queue.put(user_text)
-                input_ready_event.set()
+                queue_typed_input(user_text)
         except EOFError:
             break
         except Exception as e:
@@ -214,6 +215,14 @@ def email_monitor_worker():
 # AI CALL + HISTORY
 # ─────────────────────────────────────────────
 
+def answer_phone(query: str) -> str:
+    """Answers a request from the phone script; shown here but not spoken, since Sir is on the phone."""
+    print(f"\n[PHONE INPUT]: {query}")
+    response = get_ai_response(query)
+    print(f"\nCHLORO: {response}")
+    return response
+
+
 def get_ai_response(query: str) -> str:
     """Asks Chloro and records the turn. Failed turns stay out of history."""
     set_chloro_ui_state("thinking")
@@ -232,6 +241,7 @@ def get_ai_response(query: str) -> str:
 
     conversation_history.append({"role": "user",      "content": query})
     conversation_history.append({"role": "assistant", "content": response})
+    save_turn(query, response)
     return response
 
 # ─────────────────────────────────────────────
@@ -394,6 +404,20 @@ def main():
     threading.Thread(target=voice_worker,           daemon=True).start()
     threading.Thread(target=vision,                 daemon=True).start()
 
+    # Off unless a token is set, because the phone link can open and close apps on this PC
+    token = os.getenv("CHLORO_TOKEN")
+    if token:
+        try:
+            start_remote(answer_phone, token)
+            print(f"[SYSTEM]: Phone link listening on port {REMOTE_PORT}...")
+        except OSError as e:
+            log.error(f"Phone link could not start: {e}")
+
+    try:
+        listen_for_typing(queue_typed_input)
+    except OSError as e:
+        log.error(f"HUD chat box could not connect: {e}")
+
     greeting()
 
     while not shutdown_event.is_set():
@@ -424,6 +448,7 @@ def main():
         query = str(query).strip()
         if not query:
             continue
+        show_chat("you", query)
 
         query_lower = query.lower()
 

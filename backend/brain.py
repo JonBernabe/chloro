@@ -15,6 +15,7 @@ from dotenv import load_dotenv
 
 from eye import get_snapshot_jpeg
 from media import POLITE, media_answer, process_path
+from memory import memory_answer, memory_context
 from web import live_info, news_answer
 
 BASE_DIR     = os.path.dirname(os.path.abspath(__file__))
@@ -69,13 +70,15 @@ APP_ALIASES = {"vs code": "visual studio code", "vscode": "visual studio code"}
 SYSTEM_PROMPT = f"""
 You are CHLORO, Sir's personal AI assistant on a Windows PC. Always call the user "Sir".
 
-Answer whatever Sir asks, whether general knowledge, science, math, colors, coding, advice or small talk, directly from what you know. Give the real answer first, in one to three short sentences. Your replies are read aloud, so use plain spoken sentences with no markdown, lists, emoji or code. Be calm, practical and honest.
+Answer whatever Sir asks, whether general knowledge, science, math, colors, coding, advice or small talk, directly from what you know. Give the real answer first, in one to three short sentences. Your replies are read aloud, so use plain spoken sentences with no markdown, lists, emoji or code. Be calm, practical and honest. Answer only what Sir asked: never add weather, news or other extras, and never make up headlines, temperatures or numbers.
 
 Each message starts with a [SYSTEM METRICS] line with the current date and time and Sir's job-search numbers. Use the date and time when Sir asks for them. Use the job numbers only when Sir asks about emails, jobs, applications or interviews. Otherwise never mention that line.
 
 Chloro's own code opens any app installed on this PC, such as Spotify, Edge, Discord or Steam, when Sir says "open" with the app name, and closes it when Sir says "close" with the name. For Spotify, that code can pause, resume, skip songs and say what is playing; when Sir says "play" and a song or artist, it opens a Spotify search and Sir presses play, because it can't start a specific song. That code runs before a message reaches you and tells Sir the result itself. You cannot control apps, play music, see the screen, run commands or read email bodies, so never claim you did, are doing or will retry an action, and never make up error codes or technical reasons. If Sir says something didn't work, explain what Chloro can and can't do instead.
 
 Your own knowledge stops in 2024 and you can't browse the web yourself. When a question needs fresh facts, Chloro's code fetches weather or Wikipedia and adds a [LIVE INFO] block to the message, and it reads news headlines to Sir itself. Answer from that block and trust it over your own memory. If Sir asks about weather, news, scores, prices or who holds an office now and there is no [LIVE INFO] block, reply with exactly: "I can't check live information, Sir. My knowledge stops in 2024."
+
+A [MEMORY] block holds things Sir asked you to remember and earlier chats that may relate. Use it when it helps, especially for questions about Sir, trust it over guesses, and don't mention it otherwise.
 
 If a webcam image is attached, describe what you see. Otherwise never mention the camera.
 """.strip()
@@ -217,8 +220,9 @@ def ask_model(question: str, history: list[dict], context: str) -> str:
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
             *history,
-            # Live info rides along with this turn only, like the metrics header
-            _build_user_message(question, context + live_info(question)),
+            # Memory and live info ride along with this turn only, like the metrics header;
+            # recall skips the turns already in `history`
+            _build_user_message(question, context + memory_context(question, len(history) // 2) + live_info(question)),
         ],
         "stream": False,
         "keep_alive": KEEP_ALIVE,
@@ -252,7 +256,9 @@ def ask_chloro(question: str, history: list[dict] = (), context: str = "") -> st
     `context` goes to the model on this turn only and is never stored in history.
     Raises ChloroError on failure.
     """
-    local_response = handle_local_action(question) or media_answer(question) or news_answer(question)
+    # Memory first, so "remember to start the oven" is saved instead of looking for an app called oven
+    local_response = (memory_answer(question) or handle_local_action(question)
+                      or media_answer(question) or news_answer(question))
     if local_response:
         return local_response
 
