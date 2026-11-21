@@ -363,6 +363,7 @@ def build_context_header() -> str:
 
     return (
         f"[SYSTEM METRICS — "
+        f"Now: {datetime.now():%A %B %d %Y, %I:%M %p}, "
         f"Unread Job Emails: {s['unread_job_alerts']}, "
         f"Total Applications: {s['total_applications']}, "
         f"Interviewing: {interviews}, "

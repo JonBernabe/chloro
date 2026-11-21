@@ -7,7 +7,9 @@ Run with: python -m unittest test_brain
 import importlib
 import io
 import json
+import os
 import socket
+import subprocess
 import sys
 import unittest
 import urllib.error
@@ -40,6 +42,12 @@ class ModelCase(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+        # No real internet lookups in tests; test_web covers them
+        self.live_info = patch.object(brain, "live_info", return_value="").start()
+        self.news_answer = patch.object(brain, "news_answer", return_value=None).start()
+        self.media_answer = patch.object(brain, "media_answer", return_value=None).start()  # test_media covers it
+        self.addCleanup(patch.stopall)
+
     def sent(self):
         return json.loads(self.requests[-1].data)
 
@@ -69,25 +77,175 @@ class TestRequest(ModelCase):
             {"role": "user", "content": "[SYSTEM METRICS]\nAnd now?"},
         ])
 
+    def test_live_info_rides_along_with_this_turn(self):
+        self.use_server()
+        self.live_info.return_value = "[LIVE INFO, fetched just now]\nWeather in Manila. Now: rain\n"
+        brain.ask_chloro("what's the weather?", context="[SYSTEM METRICS]\n")
+
+        self.live_info.assert_called_once_with("what's the weather?")
+        self.assertEqual(self.sent()["messages"][-1]["content"],
+                         "[SYSTEM METRICS]\n[LIVE INFO, fetched just now]\nWeather in Manila. Now: rain\nwhat's the weather?")
+
+    def test_news_is_read_without_the_model(self):
+        self.use_server()
+        self.news_answer.return_value = "Here are the top headlines, Sir. Typhoon nears Luzon."
+        self.assertEqual(brain.ask_chloro("what's the news?"), "Here are the top headlines, Sir. Typhoon nears Luzon.")
+        self.assertEqual(self.requests, [])
+
     def test_returns_text(self):
         self.use_server(body=reply("  Hello, Sir.\n"))
         self.assertEqual(brain.ask_chloro("Hello"), "Hello, Sir.")
 
+    def test_echoed_live_info_tag_is_not_spoken(self):
+        self.use_server(body=reply("It is 32 degrees in Manila, Sir. [LIVE INFO]"))
+        self.assertEqual(brain.ask_chloro("weather?"), "It is 32 degrees in Manila, Sir.")
+
+
+INSTALLED_APPS = [
+    ("Notepad",               "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"),
+    ("Calculator",            "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
+    ("Spotify",               "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"),
+    ("Microsoft Edge",        "MSEdge"),
+    ("Visual Studio Code",    "Microsoft.VisualStudioCode"),
+    ("Discord",               "com.squirrel.Discord.Discord"),
+    ("Uninstall Discord",     "discord-uninstaller"),
+    ("Steam",                 r"{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}\Steam\Steam.exe"),
+    ("Google Chrome",         "Chrome"),
+    ("Chrome Remote Desktop", "ChromeRemote"),
+]
+
 
 class TestLocalActions(ModelCase):
-    def test_app_launch_skips_the_model(self):
+    def setUp(self):
         self.use_server()
-        with patch.object(brain, "_launch") as launch:
-            result = brain.ask_chloro("open notepad", context="[SYSTEM METRICS]\n")
+        for name, kwargs in (("_installed_apps", {"return_value": INSTALLED_APPS}), ("_open_uri", {})):
+            patcher = patch.object(brain, name, **kwargs)
+            setattr(self, name, patcher.start())
+            self.addCleanup(patcher.stop)
 
-        launch.assert_called_once()
-        self.assertEqual(result, "Opening Notepad, Sir.")
+    def test_installed_apps_open_without_the_model(self):
+        cases = {
+            "open notepad"                : ("Notepad",            "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"),
+            "can you open spotify?"       : ("Spotify",            "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"),
+            "can you open edge for me?"   : ("Microsoft Edge",     "MSEdge"),
+            "please launch the calculator": ("Calculator",         "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
+            "open vs code"                : ("Visual Studio Code", "Microsoft.VisualStudioCode"),
+            "open discord"                : ("Discord",            "com.squirrel.Discord.Discord"),
+            "can you launch steam?"       : ("Steam",              r"{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}\Steam\Steam.exe"),
+            "open chrome please"          : ("Google Chrome",      "Chrome"),
+        }
+        for question, (title, app_id) in cases.items():
+            with self.subTest(question=question):
+                self._open_uri.reset_mock()
+                self.assertEqual(brain.ask_chloro(question, context="[SYSTEM METRICS]\n"), f"Opening {title}, Sir.")
+                self._open_uri.assert_called_once_with(rf"shell:AppsFolder\{app_id}")
         self.assertEqual(self.requests, [])
 
-    def test_unknown_app_goes_to_the_model(self):
-        self.use_server()
-        brain.ask_chloro("open a discussion about Python")
-        self.assertEqual(len(self.requests), 1)
+    def test_sentences_that_are_not_app_requests_go_to_the_model(self):
+        questions = [
+            "open a discussion about Python",
+            "spotify is great, start a story",   # app named before the verb
+            "how can i have you open or have a skill that can open an applications",
+        ]
+        for question in questions:
+            brain.ask_chloro(question)
+        self._open_uri.assert_not_called()
+        self.assertEqual(len(self.requests), len(questions))
+
+    def test_missing_app_is_never_claimed_as_opened(self):
+        self._installed_apps.return_value = [("Microsoft Edge", "MSEdge")]
+        cases = {
+            "open discord"            : "I couldn't find an app called discord on this PC, Sir.",
+            "open my knowledge notes" : "I couldn't find an app called knowledge notes on this PC, Sir.",
+        }
+        for question, expected in cases.items():
+            with self.subTest(question=question):
+                self.assertEqual(brain.ask_chloro(question), expected)
+        self._open_uri.assert_not_called()   # "knowledge" must not open Edge
+        self.assertEqual(self.requests, [])
+
+    def test_app_list_failure_is_spoken(self):
+        self._installed_apps.side_effect = subprocess.TimeoutExpired("powershell", 30)
+        self.assertEqual(brain.ask_chloro("open discord"), "I couldn't check which apps are installed, Sir.")
+        self.assertEqual(self.requests, [])
+
+
+class TestCloseApps(unittest.TestCase):
+    WINDOWS = {  # hwnd: (title, window class, pid, program path)
+        1: ("Tory Lanez - The Color Violet", "Chrome_WidgetWin_0", 100, r"C:\WindowsApps\Spotify.exe"),
+        2: ("app.py - chloro - Visual Studio Code", "Chrome_WidgetWin_1", 200, r"C:\VS Code\Code.exe"),
+        3: ("Downloads", "CabinetWClass", 300, r"C:\Windows\explorer.exe"),
+        4: ("Program Manager", "Progman", 300, r"C:\Windows\explorer.exe"),
+        5: ("My notes - Google Chrome", "Chrome_WidgetWin_1", 400, r"C:\Chrome\chrome.exe"),
+        6: ("Chloro Visual Input Stream", "Main HighGUI class", os.getpid(), r"C:\Python\python.exe"),
+        7: ("Calculator", "ApplicationFrameWindow", 500, r"C:\Windows\ApplicationFrameHost.exe"),
+    }
+
+    def setUp(self):
+        self.closed = []
+        windows = self.WINDOWS
+        fakes = [
+            (brain, "_installed_apps", {"return_value": INSTALLED_APPS + [("File Explorer", "explorer"), ("Sticky Notes", "notes")]}),
+            (brain, "process_path", {"side_effect": lambda pid: next(w[3] for w in windows.values() if w[2] == pid)}),
+            (brain.win32gui, "EnumWindows", {"side_effect": lambda callback, extra: [callback(h, extra) for h in windows]}),
+            (brain.win32gui, "GetWindowText", {"side_effect": lambda h: windows[h][0]}),
+            (brain.win32gui, "GetClassName", {"side_effect": lambda h: windows[h][1]}),
+            (brain.win32gui, "IsWindowVisible", {"return_value": True}),
+            (brain.win32gui, "PostMessage", {"side_effect": lambda h, msg, *_: self.closed.append((h, msg))}),
+            (brain.win32process, "GetWindowThreadProcessId", {"side_effect": lambda h: (0, windows[h][2])}),
+        ]
+        for target, name, kwargs in fakes:
+            patcher = patch.object(target, name, **kwargs)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def closes(self, question, reply, hwnds):
+        self.closed.clear()
+        self.assertEqual(brain.handle_local_action(question), reply)
+        self.assertEqual(self.closed, [(h, brain.win32con.WM_CLOSE) for h in hwnds])
+
+    def test_closes_the_named_app_like_clicking_x(self):
+        self.closes("close spotify", "Closing Spotify, Sir.", [1])
+        self.closes("can you close vs code?", "Closing Visual Studio Code, Sir.", [2])
+        self.closes("close calculator", "Closing Calculator, Sir.", [7])
+
+    def test_file_explorer_closes_folders_not_the_desktop(self):
+        self.closes("close file explorer", "Closing File Explorer, Sir.", [3])
+
+    def test_never_closes_chloro_itself(self):
+        self.closes("close python", "python doesn't seem to be open, Sir.", [])
+
+    def test_a_word_in_another_window_title_is_not_a_match(self):
+        self.closes("close notes", "Sticky Notes doesn't seem to be open, Sir.", [])  # Chrome's "My notes" stays
+
+    def test_app_that_is_not_open(self):
+        self.closes("quit discord", "Discord doesn't seem to be open, Sir.", [])
+
+    def test_vague_requests_close_nothing(self):
+        for question in ("close it", "close everything", "close all apps"):
+            with self.subTest(question=question):
+                self.closes(question, "Which app should I close, Sir?", [])
+
+    def test_questions_about_closing_go_to_the_model(self):
+        self.closes("how do I exit vim?", None, [])
+
+
+class TestInstalledApps(unittest.TestCase):
+    def setUp(self):
+        brain._installed_apps.cache_clear()
+        self.addCleanup(brain._installed_apps.cache_clear)
+
+    def read(self, powershell_json):
+        done = subprocess.CompletedProcess([], 0, stdout=powershell_json)
+        with patch.object(brain.subprocess, "run", return_value=done):
+            return brain._installed_apps()
+
+    def test_reads_every_app(self):
+        apps = self.read('[{"Name":"Notepad","AppID":"np!App"},{"Name":"Steam","AppID":"steam.exe"}]')
+        self.assertEqual(apps, [("Notepad", "np!App"), ("Steam", "steam.exe")])
+
+    def test_reads_a_lone_app(self):
+        self.assertEqual(self.read('{"Name":"Notepad","AppID":"np!App"}'), [("Notepad", "np!App")])
 
 
 class TestVision(ModelCase):
@@ -103,6 +261,7 @@ class TestVision(ModelCase):
             "this is a great idea",
             "I'll see you tomorrow",
             "show me the weather",
+            "blue + green what color will it be",
         ]
         with patch.object(brain, "get_snapshot_jpeg", return_value=b"jpeg") as snapshot:
             for question in questions:

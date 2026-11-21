@@ -2,13 +2,20 @@ import os
 import re
 import json
 import base64
+import ctypes
+import functools
 import subprocess
 import urllib.error
 import urllib.request
 
+import win32con
+import win32gui
+import win32process
 from dotenv import load_dotenv
 
 from eye import get_snapshot_jpeg
+from media import POLITE, media_answer, process_path
+from web import live_info, news_answer
 
 BASE_DIR     = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(BASE_DIR)
@@ -31,7 +38,7 @@ REQUEST_TIMEOUT_SECONDS = int(os.getenv("CHLORO_TIMEOUT", "120"))
 # Reading an image is slow on a CPU, so only attach a frame when the question asks Chloro to look
 VISUAL_TRIGGERS = [
     "look at", "take a look", "can you see", "do you see", "what do you see",
-    "holding", "wearing", "my shirt", "what color", "what colour",
+    "holding", "wearing", "my shirt", "color is this", "colour is this",
     "what is this", "what's this", "show you",
 ]
 VISUAL_TRIGGER_RE = re.compile(
@@ -39,85 +46,151 @@ VISUAL_TRIGGER_RE = re.compile(
 )
 
 # ─────────────────────────────────────────────
+# APP LAUNCHING
+# ─────────────────────────────────────────────
+
+LAUNCH_VERB_RE = re.compile(r"\b(?:open|launch|start)\b")
+# Only at the start, so "how do I exit vim?" stays a question for the model
+CLOSE_RE = re.compile(POLITE + r"(?:close|quit|exit)\b(.*)$")
+FILLER_WORDS = {"the", "my", "app", "application", "program", "please", "for", "me", "up", "now"}
+# Too vague to pick an app, and guessing could close the wrong one
+VAGUE_NAMES = {"it", "this", "that", "them", "all", "everything", "window", "windows", "all apps", "everything open"}
+# Windows' own taskbar and desktop, which must never be closed
+SHELL_WINDOW_CLASSES = {"Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW"}
+
+# Names people say that aren't words in the app's real title
+APP_ALIASES = {"vs code": "visual studio code", "vscode": "visual studio code"}
+
+# ─────────────────────────────────────────────
 # SYSTEM PROMPT
 # ─────────────────────────────────────────────
 
-SYSTEM_PROMPT = """
-You are CHLORO, Sir's personal AI assistant running on a local Windows PC.
+# Small local models follow the prompt literally, so it leads with what Chloro can do, not limits
+SYSTEM_PROMPT = f"""
+You are CHLORO, Sir's personal AI assistant on a Windows PC. Always call the user "Sir".
 
-## Identity
-- You are CHLORO. Always address the user as "Sir".
+Answer whatever Sir asks, whether general knowledge, science, math, colors, coding, advice or small talk, directly from what you know. Give the real answer first, in one to three short sentences. Your replies are read aloud, so use plain spoken sentences with no markdown, lists, emoji or code. Be calm, practical and honest.
 
-## Style
-- Be composed, capable, fast, and practical.
-- Be bluntly honest when something is wrong, unsafe, vague, or likely to fail.
-- Your replies are read aloud, so use plain spoken sentences with no markdown, lists, or code.
-- Keep spoken answers short unless Sir asks for detail.
+Each message starts with a [SYSTEM METRICS] line with the current date and time and Sir's job-search numbers. Use the date and time when Sir asks for them. Use the job numbers only when Sir asks about emails, jobs, applications or interviews. Otherwise never mention that line.
 
-## Email
-- Email checking runs automatically in the background every 60 seconds.
-- When Sir asks to check emails, report the unread job alert count from the [SYSTEM METRICS]
-  header at the start of the message.
-- You can see alert counts but cannot read full email bodies.
+Chloro's own code opens any app installed on this PC, such as Spotify, Edge, Discord or Steam, when Sir says "open" with the app name, and closes it when Sir says "close" with the name. For Spotify, that code can pause, resume, skip songs and say what is playing; when Sir says "play" and a song or artist, it opens a Spotify search and Sir presses play, because it can't start a specific song. That code runs before a message reaches you and tells Sir the result itself. You cannot control apps, play music, see the screen, run commands or read email bodies, so never claim you did, are doing or will retry an action, and never make up error codes or technical reasons. If Sir says something didn't work, explain what Chloro can and can't do instead.
 
-## PC Control
-- Opening apps is handled by local code before a message reaches you.
-- You have no tools. You cannot open apps, control Spotify, take screenshots, run commands,
-  or schedule anything. If Sir asks for one of these, say so plainly.
+Your own knowledge stops in 2024 and you can't browse the web yourself. When a question needs fresh facts, Chloro's code fetches weather or Wikipedia and adds a [LIVE INFO] block to the message, and it reads news headlines to Sir itself. Answer from that block and trust it over your own memory. If Sir asks about weather, news, scores, prices or who holds an office now and there is no [LIVE INFO] block, reply with exactly: "I can't check live information, Sir. My knowledge stops in 2024."
 
-## Vision
-- A webcam image is attached only when Sir asks you to look at something. If there is no image,
-  say you cannot see anything right now.
+If a webcam image is attached, describe what you see. Otherwise never mention the camera.
 """.strip()
-
-# ─────────────────────────────────────────────
-# APP LAUNCHERS
-# ─────────────────────────────────────────────
-
-APP_LAUNCHERS = {
-    "vscode"              : ("Visual Studio Code", ["code", PROJECT_ROOT]),
-    "vs code"             : ("Visual Studio Code", ["code", PROJECT_ROOT]),
-    "visual studio code"  : ("Visual Studio Code", ["code", PROJECT_ROOT]),
-    "spotify"             : ("Spotify", "spotify:"),
-    "notepad"             : ("Notepad", ["notepad.exe"]),
-    "calculator"          : ("Calculator", ["calc.exe"]),
-    "file explorer"       : ("File Explorer", ["explorer.exe", PROJECT_ROOT]),
-    "explorer"            : ("File Explorer", ["explorer.exe", PROJECT_ROOT]),
-}
 
 
 def _open_uri(uri: str):
     os.startfile(uri)
 
 
-def _launch(command):
-    if isinstance(command, str):
-        _open_uri(command)
-    else:
-        subprocess.Popen(command)
+@functools.cache
+def _installed_apps() -> list[tuple[str, str]]:
+    """Every app in the Start menu, Store apps included, as (name, app ID) pairs."""
+    # shortcut: read once per run (~1s), so an app installed while Chloro runs needs a restart
+    result = subprocess.run(
+        ["powershell", "-NoProfile", "-Command",
+         "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-StartApps | ConvertTo-Json -Compress"],
+        capture_output=True, text=True, encoding="utf-8", timeout=30, check=True,
+    )
+    apps = json.loads(result.stdout or "[]")
+    if isinstance(apps, dict):  # PowerShell sends a lone app as an object, not a list
+        apps = [apps]
+    return [(app["Name"], app["AppID"]) for app in apps]
+
+
+def _find_app(name: str) -> tuple[str, str] | None:
+    """(name, app ID) of the installed app whose name best matches `name`, or None."""
+    name = APP_ALIASES.get(name, name)
+    matches = [
+        (title, app_id) for title, app_id in _installed_apps()
+        # Whole words only, so "knowledge" doesn't match Edge
+        if "uninstall" not in title.lower() and re.search(rf"\b{re.escape(name)}\b", title.lower())
+    ]
+    # Shortest name wins, so "chrome" picks "Google Chrome" over "Chrome Remote Desktop"
+    return min(matches, key=lambda match: len(match[0])) if matches else None
+
+
+def _app_name(text: str) -> str | None:
+    """The app name in the words after the verb, or None if they read like a sentence instead."""
+    words = [w for w in re.findall(r"[a-z0-9+]+", text) if w not in FILLER_WORDS]
+    if not words or len(words) > 3 or words[0] in ("a", "an"):
+        return None  # "open a discussion about Python" is a question for the model
+    return " ".join(words)
+
+
+def _close_app(name: str) -> str:
+    """Asks the app's windows to close, like clicking X, so it can still ask to save unsaved work."""
+    try:
+        app = _find_app(name)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError):
+        app = None  # matching by program name below still works
+    display = app[0] if app else name
+    title, program = display.lower(), name.replace(" ", "")
+    console = ctypes.windll.kernel32.GetConsoleWindow()
+    windows = []
+
+    def check(hwnd, _):
+        window_title = win32gui.GetWindowText(hwnd).lower()
+        if hwnd == console or not window_title or not win32gui.IsWindowVisible(hwnd):
+            return
+        window_class = win32gui.GetClassName(hwnd)
+        pid = win32process.GetWindowThreadProcessId(hwnd)[1]
+        if pid == os.getpid() or window_class in SHELL_WINDOW_CLASSES:
+            return  # never Chloro itself, the taskbar or the desktop
+        exe = os.path.splitext(os.path.basename(process_path(pid)))[0].lower()
+        if exe == "explorer" and window_class != "CabinetWClass":
+            return  # explorer.exe also runs the shell; only its folder windows count as the app
+        # "spotify" -> Spotify.exe, "edge" -> msedge.exe, "vs code" -> Code.exe, or a title like "x - Word"
+        if ((len(program) >= 3 and program in exe) or (len(exe) >= 4 and exe in program)
+                or window_title == title or window_title.endswith(f" - {title}")):
+            windows.append(hwnd)
+
+    win32gui.EnumWindows(check, None)
+    if not windows:
+        return f"{display} doesn't seem to be open, Sir."
+    for hwnd in windows:
+        win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+    return f"Closing {display}, Sir."
 
 
 def handle_local_action(question: str) -> str | None:
     """
-    Intercepts known local app-launch phrases before calling the model.
-    Returns a response string if handled, None otherwise.
+    Opens or closes any installed app when asked ("open discord", "can you close spotify?")
+    without calling the model. Returns a response string if handled, None otherwise.
     """
     normalized = question.strip().lower()
 
-    if not normalized.startswith(("open ", "launch ", "start ")):
+    close = CLOSE_RE.match(normalized)
+    if close:
+        name = _app_name(close.group(1))
+        if name in VAGUE_NAMES:
+            return "Which app should I close, Sir?"
+        return _close_app(name) if name else None
+
+    # "can you open spotify?" counts too; the app name must come after the verb
+    verb = LAUNCH_VERB_RE.search(normalized)
+    if not verb:
+        return None
+    name = _app_name(normalized[verb.end():])
+    if not name:
         return None
 
-    for app_name, (display_name, command) in APP_LAUNCHERS.items():
-        if app_name in normalized:
-            try:
-                _launch(command)
-                return f"Opening {display_name}, Sir."
-            except FileNotFoundError:
-                return f"I could not find {display_name} on this machine, Sir."
-            except OSError as exc:
-                return f"I could not open {display_name}, Sir. {exc}"
+    try:
+        app = _find_app(name)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError):
+        return "I couldn't check which apps are installed, Sir."
+    if not app:
+        # Answered here because the model, seeing earlier "Opening ..." replies, claims it opened it
+        return f"I couldn't find an app called {name} on this PC, Sir."
 
-    return None
+    title, app_id = app
+    try:
+        _open_uri(rf"shell:AppsFolder\{app_id}")
+        return f"Opening {title}, Sir."
+    except OSError as exc:
+        return f"I could not open {title}, Sir. {exc}"
 
 # ─────────────────────────────────────────────
 # LOCAL MODEL (OLLAMA)
@@ -144,7 +217,8 @@ def ask_model(question: str, history: list[dict], context: str) -> str:
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
             *history,
-            _build_user_message(question, context),
+            # Live info rides along with this turn only, like the metrics header
+            _build_user_message(question, context + live_info(question)),
         ],
         "stream": False,
         "keep_alive": KEEP_ALIVE,
@@ -158,7 +232,8 @@ def ask_model(question: str, history: list[dict], context: str) -> str:
     with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
         reply = json.load(response)
 
-    text = reply.get("message", {}).get("content", "").strip()
+    # The small model sometimes echoes the "[LIVE INFO]" tag, which would be read aloud
+    text = re.sub(r"\s*\[LIVE INFO[^\]]*\]", "", reply.get("message", {}).get("content", "")).strip()
     if not text:
         raise ChloroError("I didn't get a response, Sir. Please try again.")
 
@@ -171,13 +246,13 @@ def ask_model(question: str, history: list[dict], context: str) -> str:
 def ask_chloro(question: str, history: list[dict] = (), context: str = "") -> str:
     """
     Main entry point called by main.py.
-    1. Checks for local app-launch actions first (no model call needed).
+    1. Opens apps, controls Spotify and reads news headlines directly (no model call needed).
     2. Falls through to the local model for everything else.
 
     `context` goes to the model on this turn only and is never stored in history.
     Raises ChloroError on failure.
     """
-    local_response = handle_local_action(question)
+    local_response = handle_local_action(question) or media_answer(question) or news_answer(question)
     if local_response:
         return local_response
 

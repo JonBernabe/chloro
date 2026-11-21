@@ -326,6 +326,13 @@ class TestHandleCommand(unittest.TestCase):
 class TestBuildContextHeader(unittest.TestCase):
     """Tests for context header generation."""
 
+    def test_contains_current_time(self):
+        from datetime import datetime
+        with patch("main.datetime") as mock_dt:
+            mock_dt.now.return_value = datetime(2026, 11, 21, 13, 5)
+            header = M.build_context_header()
+        self.assertIn("Now: Saturday November 21 2026, 01:05 PM", header)
+
     def setUp(self):
         reset_state()
 
