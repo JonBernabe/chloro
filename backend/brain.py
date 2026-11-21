@@ -1,39 +1,42 @@
 import os
+import re
 import json
 import base64
 import subprocess
 import urllib.error
 import urllib.request
 
+from dotenv import load_dotenv
+
+from eye import get_snapshot_jpeg
+
 BASE_DIR     = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(BASE_DIR)
 
-OPENCLAW_CONFIG = os.path.join(
-    os.path.expanduser("~"),
-    ".openclaw",
-    "openclaw.json",
-)
+load_dotenv(os.path.join(PROJECT_ROOT, ".env"))
 
-GATEWAY_URL = os.getenv(
-    "OPENCLAW_GATEWAY_URL",
-    "http://127.0.0.1:18789/v1/chat/completions",
-)
+# Free local model served by Ollama. gemma3:4b fits in 12 GB of RAM and can read webcam frames
+MODEL = os.getenv("CHLORO_MODEL", "gemma3:4b")
 
-MODEL = os.getenv("CHLORO_MODEL", "openclaw/default")
+OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
 
-# Lowered from 120 — gateway itself times out around 90s on CPU-only hardware
-REQUEST_TIMEOUT_SECONDS = int(os.getenv("CHLORO_TIMEOUT", "90"))
+# Spoken replies are short; the cap stops a rambling answer tying up the CPU for minutes
+MAX_TOKENS = 400
 
-# Visual keyword triggers — only attaches snapshot when these appear in query
+# Keeps the model loaded between questions so each one doesn't wait for a reload from disk
+KEEP_ALIVE = "30m"
+
+REQUEST_TIMEOUT_SECONDS = int(os.getenv("CHLORO_TIMEOUT", "120"))
+
+# Reading an image is slow on a CPU, so only attach a frame when the question asks Chloro to look
 VISUAL_TRIGGERS = [
-    "look", "see", "holding", "color", "wearing",
-    "this", "shirt", "show", "what is", "what's on",
+    "look at", "take a look", "can you see", "do you see", "what do you see",
+    "holding", "wearing", "my shirt", "what color", "what colour",
+    "what is this", "what's this", "show you",
 ]
-
-MAX_HISTORY_ROUNDS = 5   # conversation turns kept in brain's own buffer
-
-# In-memory conversation history (brain-side, strips system metrics before storing)
-CONVERSATION_HISTORY = []
+VISUAL_TRIGGER_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(t) for t in VISUAL_TRIGGERS) + r")\b"
+)
 
 # ─────────────────────────────────────────────
 # SYSTEM PROMPT
@@ -43,40 +46,28 @@ SYSTEM_PROMPT = """
 You are CHLORO, Sir's personal AI assistant running on a local Windows PC.
 
 ## Identity
-- You are CHLORO. Never identify yourself as Qwen, ChatGPT, Llama, OpenAI, Alibaba, or any other model.
-- Always address the user as "Sir".
+- You are CHLORO. Always address the user as "Sir".
 
 ## Style
 - Be composed, capable, fast, and practical.
 - Be bluntly honest when something is wrong, unsafe, vague, or likely to fail.
+- Your replies are read aloud, so use plain spoken sentences with no markdown, lists, or code.
 - Keep spoken answers short unless Sir asks for detail.
-- Confirm actions before doing anything irreversible.
 
 ## Email
-- Email checking runs automatically in the background every 60 seconds via a background worker.
-- When Sir asks to "check emails" or "check my emails", report the current unread job alert count
-  from the [SYSTEM METRICS] header provided at the start of each message. Do NOT create a cron job.
-- Never schedule a recurring email check — it is already running.
-- If Sir asks about a specific email, say that you can see alert counts but cannot read full email
-  bodies unless Sir opens the email directly.
+- Email checking runs automatically in the background every 60 seconds.
+- When Sir asks to check emails, report the unread job alert count from the [SYSTEM METRICS]
+  header at the start of the message.
+- You can see alert counts but cannot read full email bodies.
 
 ## PC Control
-- CHLORO runs on a local Windows 11 machine via the OpenClaw gateway.
-- You CAN open apps using built-in launchers (Spotify, VS Code, Notepad, Calculator, File Explorer).
-- You CAN control Spotify playback if the spotify-player skill is enabled in OpenClaw.
-- You CAN take screenshots and see the screen if the peekaboo or camsnap skill is enabled.
-- You CAN run terminal commands if the tmux skill is enabled.
-- For risky actions (deleting files, installing software, changing security settings, sending messages,
-  posting online) — always ask Sir for approval first before proceeding.
+- Opening apps is handled by local code before a message reaches you.
+- You have no tools. You cannot open apps, control Spotify, take screenshots, run commands,
+  or schedule anything. If Sir asks for one of these, say so plainly.
 
-## Cron / Scheduling
-- Do NOT create cron jobs for tasks that are already running as background workers (email, heartbeat).
-- Only create a cron job if Sir explicitly asks to schedule something new at a specific time.
-
-## Safety
-- Do not generate raw Windows batch, PowerShell, shell, or Python scripts for automatic execution
-  without Sir's explicit approval.
-- Do not hallucinate capabilities. If a skill is not enabled, say so clearly.
+## Vision
+- A webcam image is attached only when Sir asks you to look at something. If there is no image,
+  say you cannot see anything right now.
 """.strip()
 
 # ─────────────────────────────────────────────
@@ -108,7 +99,7 @@ def _launch(command):
 
 def handle_local_action(question: str) -> str | None:
     """
-    Intercepts known local app-launch phrases before hitting the gateway.
+    Intercepts known local app-launch phrases before calling the model.
     Returns a response string if handled, None otherwise.
     """
     normalized = question.strip().lower()
@@ -129,136 +120,79 @@ def handle_local_action(question: str) -> str | None:
     return None
 
 # ─────────────────────────────────────────────
-# GATEWAY AUTH
+# LOCAL MODEL (OLLAMA)
 # ─────────────────────────────────────────────
 
-def _get_gateway_token() -> str | None:
-    token = os.getenv("OPENCLAW_GATEWAY_TOKEN") or os.getenv("OPENCLAW_GATEWAY_PASSWORD")
-    if token:
-        return token
-
-    if not os.path.exists(OPENCLAW_CONFIG):
-        return None
-
-    try:
-        with open(OPENCLAW_CONFIG, "r", encoding="utf-8") as f:
-            config = json.load(f)
-        auth = config.get("gateway", {}).get("auth", {})
-        return auth.get("token") or auth.get("password")
-    except (OSError, json.JSONDecodeError, TypeError):
-        return None
+class ChloroError(Exception):
+    """A failed AI turn. The message is safe to speak aloud."""
 
 
-def _load_gateway_auth_header() -> dict:
-    token = _get_gateway_token()
-    return {"Authorization": f"Bearer {token}"} if token else {}
+def _build_user_message(question: str, context: str) -> dict:
+    message = {"role": "user", "content": f"{context}{question}"}
 
-# ─────────────────────────────────────────────
-# VISION
-# ─────────────────────────────────────────────
+    if VISUAL_TRIGGER_RE.search(question.lower()):
+        jpeg = get_snapshot_jpeg()
+        if jpeg:
+            message["images"] = [base64.standard_b64encode(jpeg).decode("ascii")]
 
-def _encode_image(image_path: str) -> str | None:
-    """Encodes a local snapshot to base64 for vision-capable models."""
-    try:
-        with open(image_path, "rb") as f:
-            return base64.b64encode(f.read()).decode("utf-8")
-    except Exception:
-        return None
+    return message
 
-# ─────────────────────────────────────────────
-# GATEWAY CALL
-# ─────────────────────────────────────────────
 
-def ask_gateway(question: str) -> str:
-    global CONVERSATION_HISTORY
-
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-    messages.extend(CONVERSATION_HISTORY)
-
-    snapshot_path = os.path.join(BASE_DIR, "snapshot.jpg")
-    has_visual_trigger = any(t in question.lower() for t in VISUAL_TRIGGERS)
-
-    if has_visual_trigger and os.path.exists(snapshot_path):
-        base64_image = _encode_image(snapshot_path)
-        if base64_image:
-            messages.append({
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": question},
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": f"data:image/jpeg;base64,{base64_image}"}
-                    }
-                ]
-            })
-        else:
-            messages.append({"role": "user", "content": question})
-    else:
-        messages.append({"role": "user", "content": question})
-
+def ask_model(question: str, history: list[dict], context: str) -> str:
     payload = {
-        "model"   : MODEL,
-        "messages": messages,
-        "stream"  : False,
+        "model": MODEL,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            *history,
+            _build_user_message(question, context),
+        ],
+        "stream": False,
+        "keep_alive": KEEP_ALIVE,
+        "options": {"num_predict": MAX_TOKENS},
     }
-
     request = urllib.request.Request(
-        GATEWAY_URL,
+        OLLAMA_URL,
         data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            **_load_gateway_auth_header(),
-        },
-        method="POST",
+        headers={"Content-Type": "application/json"},
     )
-
     with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
-        result = json.loads(response.read().decode("utf-8"))
+        reply = json.load(response)
 
-    chloro_response = result["choices"][0]["message"]["content"].strip()
+    text = reply.get("message", {}).get("content", "").strip()
+    if not text:
+        raise ChloroError("I didn't get a response, Sir. Please try again.")
 
-    # Strip system metrics header from user message before storing in history
-    # to avoid polluting context with telemetry on every turn
-    clean_user_text = question
-    if question.startswith("[SYSTEM METRICS") and "]" in question:
-        clean_user_text = question.split("]", 1)[-1].strip()
-
-    # Only store plain text in history — never base64 image data
-    CONVERSATION_HISTORY.append({"role": "user",      "content": clean_user_text})
-    CONVERSATION_HISTORY.append({"role": "assistant",  "content": chloro_response})
-
-    # Trim to max history window
-    while len(CONVERSATION_HISTORY) > (MAX_HISTORY_ROUNDS * 2):
-        CONVERSATION_HISTORY.pop(0)
-
-    return chloro_response
+    return text
 
 # ─────────────────────────────────────────────
 # PUBLIC ENTRY POINT
 # ─────────────────────────────────────────────
 
-def ask_chloro(question: str) -> str:
+def ask_chloro(question: str, history: list[dict] = (), context: str = "") -> str:
     """
     Main entry point called by main.py.
-    1. Checks for local app-launch actions first (no gateway needed).
-    2. Falls through to the OpenClaw gateway for everything else.
+    1. Checks for local app-launch actions first (no model call needed).
+    2. Falls through to the local model for everything else.
+
+    `context` goes to the model on this turn only and is never stored in history.
+    Raises ChloroError on failure.
     """
     local_response = handle_local_action(question)
     if local_response:
         return local_response
 
     try:
-        return ask_gateway(question)
+        return ask_model(question, history, context)
 
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        return f"The OpenClaw gateway rejected the request, Sir. HTTP {exc.code}: {body}"
-
-    except urllib.error.URLError as exc:
-        return f"I cannot reach the OpenClaw gateway right now, Sir. URLError: {exc}"
+        if exc.code == 404:
+            raise ChloroError(f"I don't have the model {MODEL} yet, Sir. Run ollama pull {MODEL}.") from exc
+        raise ChloroError(f"The local model returned an error, Sir. HTTP {exc.code}.") from exc
 
     except TimeoutError as exc:
-        return f"The OpenClaw gateway took too long to respond, Sir. TimeoutError: {exc}"
+        raise ChloroError("The local model took too long to respond, Sir.") from exc
 
-    except (json.JSONDecodeError, KeyError, IndexError, TypeError) as exc:
-        return f"Unexpected response from the gateway, Sir. {type(exc).__name__}: {exc}"
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            raise ChloroError("The local model took too long to respond, Sir.") from exc
+        raise ChloroError("I can't reach Ollama, Sir. Please make sure it is running.") from exc

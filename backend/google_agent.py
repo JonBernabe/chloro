@@ -102,10 +102,6 @@ def check_job_emails(gmail_service) -> list[dict]:
             is_promo_spam  = any(p in subject_lower for p in PROMO_TRAP)
 
             if is_spam_sender or is_promo_spam:
-                gmail_service.users().messages().batchModify(
-                    userId='me',
-                    body={'ids': [msg['id']], 'removeLabelIds': ['UNREAD']}
-                ).execute()
                 continue
 
             # Passthrough — must match subject whitelist to count as actionable
@@ -118,11 +114,12 @@ def check_job_emails(gmail_service) -> list[dict]:
                     "id"      : msg['id'],
                 })
 
-            # Mark as read so it doesn't loop on the next scan
-            gmail_service.users().messages().batchModify(
-                userId='me',
-                body={'ids': [msg['id']], 'removeLabelIds': ['UNREAD']}
-            ).execute()
+        # Mark the whole scan read in one call so it doesn't loop on the next scan.
+        # Done last, so a scan that fails midway is retried instead of losing its alerts.
+        gmail_service.users().messages().batchModify(
+            userId='me',
+            body={'ids': [msg['id'] for msg in messages], 'removeLabelIds': ['UNREAD']}
+        ).execute()
 
         return filtered_alerts
 

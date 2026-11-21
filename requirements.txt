@@ -1,0 +1,9 @@
+python-dotenv
+SpeechRecognition
+PyAudio
+opencv-python
+pygame
+piper-tts
+google-api-python-client
+google-auth-oauthlib
+pywin32

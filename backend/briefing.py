@@ -1,33 +1,15 @@
 import os
 import sys
-import pickle
-from googleapiclient.discovery import build
 
 # Ensure Python can find sibling files in the backend directory securely
 current_dir = os.path.dirname(os.path.abspath(__file__))
 if current_dir not in sys.path:
     sys.path.append(current_dir)
 
-# Import the UI controller module and your updated whitelisted Gmail scanner function
+# Same Google sign-in, Gmail filter and sheet reader that main.py uses
 from ui_linker import set_chloro_ui_state
-from google_agent import check_job_emails 
+from google_agent import get_google_services, check_job_emails, check_sheet_status
 
-SPREADSHEET_ID = "1sqI20dH8f9WoM2XpmUNeVB3DjSCotP26XtNy98B0lSw"
-RANGE_NAME = "Sheet1!A:G"
-
-def get_google_services():
-    """Authenticates using your token and builds both Gmail and Sheets service engines."""
-    token_path = os.path.join(os.path.dirname(__file__), 'token.pickle')
-    if os.path.exists(token_path):
-        with open(token_path, 'rb') as token:
-            creds = pickle.load(token)
-        
-        # Build both required services using your token credentials
-        gmail_service = build('gmail', 'v1', credentials=creds)
-        sheets_service = build('sheets', 'v4', credentials=creds)
-        return gmail_service, sheets_service
-    else:
-        raise Exception("Google credentials not found. Please authenticate first.")
 
 def generate_startup_briefing():
     print("\n[STARTUP]: Initializing secure connections to Google Cloud Platforms...")
@@ -49,29 +31,9 @@ def generate_startup_briefing():
 
     # ---- TRACK 2: GOOGLE SHEETS WORKSPACE ANALYTICS ----
     print("🧠 [CHLORO]: Processing local application metrics from tracking matrix...")
-    interviewing_companies = []
-    pending_follow_ups = 0
-
-    try:
-        sheet = sheets_service.spreadsheets()
-        result = sheet.values().get(spreadsheetId=SPREADSHEET_ID, range=RANGE_NAME).execute()
-        rows = result.get('values', [])
-
-        if rows:
-            for row in rows[1:]:  # Skip headers
-                if len(row) < 4:
-                    continue
-
-                company = row[0]
-                status = row[3]
-                job_title = row[6] if len(row) > 6 else "Position"
-
-                if status.lower() == "interviewing":
-                    interviewing_companies.append(f"{job_title} at {company}")
-                elif status.lower() == "pending follow-up":
-                    pending_follow_ups += 1
-    except Exception as e:
-        print(f"[SHEETS ERROR]: Could not pull matrix data. {e}")
+    sheet = check_sheet_status(sheets_service)
+    interviewing_companies = sheet["interviewing"]
+    pending_follow_ups = sheet["pending_followup"]
 
     # ---- TRACK 3: CHOREOGRAPHED SYSTEM BRIEFING DELIVERY ----
     # 2. Shift UI cleanly to Purple (Answering) while compiling the final terminal report

@@ -9,22 +9,20 @@ import win32gui
 import win32con
 from datetime import datetime
 from collections import deque
-from brain import ask_chloro
-from ears import listen
+from brain import ask_chloro, ChloroError
+from ears import listen, set_speaking
 from voice import speak
 from eye import vision
 from google_agent import get_google_services, check_job_emails, check_sheet_status
+from ui_linker import set_chloro_ui_state
 
 # ─────────────────────────────────────────────
 # CONSTANTS
 # ─────────────────────────────────────────────
 
 CHLORO_UI_TITLE         = "CHLORO"
-TARGET_SPREADSHEET_ID   = "1sqI20dH8f9WoM2XpmUNeVB3DjSCotP26XtNy98B0lSw"
 EMAIL_POLL_INTERVAL     = 60        # seconds between Gmail + Sheets sync
 MAX_HISTORY_TURNS       = 10        # conversation turns kept in RAM buffer
-AI_MAX_RETRIES          = 3         # retry attempts on ask_chloro failure
-AI_RETRY_DELAY          = 1.5       # seconds between retries
 SPEAK_QUEUE_MAXSIZE     = 5         # max queued voice lines before dropping
 
 EXIT_KEYWORDS = {"exit", "quit", "goodbye", "shutdown", "stop"}
@@ -78,7 +76,6 @@ system_state = {
     "total_applications" : 0,
     "all_applications"   : [],   # full list: [{company, position, status}]
     "last_sync_time"     : "Never",
-    "last_vision_frame"  : None,
 }
 
 # ─────────────────────────────────────────────
@@ -118,7 +115,13 @@ def voice_worker():
         try:
             text = speak_queue.get(timeout=0.5)
             if not muted:
-                speak(text)
+                set_speaking(True)
+                set_chloro_ui_state("answering")
+                try:
+                    speak(text)
+                finally:
+                    set_speaking(False)
+                    set_chloro_ui_state("listening")
             speak_queue.task_done()
         except queue.Empty:
             continue
@@ -208,33 +211,28 @@ def email_monitor_worker():
         shutdown_event.wait(timeout=EMAIL_POLL_INTERVAL)
 
 # ─────────────────────────────────────────────
-# AI CALL WITH RETRY + HISTORY
+# AI CALL + HISTORY
 # ─────────────────────────────────────────────
 
-def ask_with_retry(query: str) -> str:
-    """Calls ask_chloro with conversation history injected. Retries on failure."""
-    history_text = ""
-    if conversation_history:
-        lines = []
-        for turn in conversation_history:
-            role = "You" if turn["role"] == "user" else "Chloro"
-            lines.append(f"{role}: {turn['content']}")
-        history_text = "\n".join(lines) + "\n"
+def get_ai_response(query: str) -> str:
+    """Asks Chloro and records the turn. Failed turns stay out of history."""
+    set_chloro_ui_state("thinking")
+    try:
+        response = ask_chloro(
+            query,
+            history=list(conversation_history),
+            context=build_context_header(),
+        )
+    except ChloroError as e:
+        log.error(f"AI error: {e.__cause__ or e}")
+        return str(e)
+    finally:
+        # The voice worker switches the HUD to answering while the reply is spoken
+        set_chloro_ui_state("listening")
 
-    full_query = history_text + f"You: {query}"
-
-    for attempt in range(1, AI_MAX_RETRIES + 1):
-        try:
-            response = ask_chloro(full_query)
-            if response:
-                return response
-            log.warning(f"Empty response on attempt {attempt}.")
-        except Exception as e:
-            log.error(f"ask_chloro error (attempt {attempt}/{AI_MAX_RETRIES}): {e}")
-            if attempt < AI_MAX_RETRIES:
-                time.sleep(AI_RETRY_DELAY)
-
-    return "I encountered an issue and could not process your request. Please try again."
+    conversation_history.append({"role": "user",      "content": query})
+    conversation_history.append({"role": "assistant", "content": response})
+    return response
 
 # ─────────────────────────────────────────────
 # COMMAND HANDLER
@@ -314,7 +312,7 @@ def handle_command(cmd: str) -> bool:
     elif matched == "unmute":
         muted = False
         print("[SYSTEM]: Voice unmuted.")
-        speak("Voice restored.")
+        _safe_speak("Voice restored.")
 
     elif matched == "help":
         help_text = (
@@ -388,7 +386,7 @@ def main():
     print("[SYSTEM]: Gmail + Sheets background scanner running...")
     print("[SYSTEM]: Voice worker active...")
     print("Type 'help' for available commands.")
-    print("Speak naturally OR type below at any time.\n")
+    print("Say 'Chloro' with your request, OR type below at any time.\n")
 
     threading.Thread(target=console_input_thread, daemon=True).start()
     threading.Thread(target=email_monitor_worker,  daemon=True).start()
@@ -398,7 +396,8 @@ def main():
     greeting()
 
     while not shutdown_event.is_set():
-        input_ready_event.wait(timeout=1)
+        # Short wait because only typing sets the event; voice is picked up on the next poll
+        input_ready_event.wait(timeout=0.1)
         query = None
 
         # Priority 1: Keyboard input
@@ -434,15 +433,8 @@ def main():
         if handle_command(query):
             continue
 
-        # Build context header with live job data and send to AI
-        context_header = build_context_header()
-        full_query     = context_header + query
-
-        conversation_history.append({"role": "user", "content": query})
-
         try:
-            ai_response = ask_with_retry(full_query)
-            conversation_history.append({"role": "assistant", "content": ai_response})
+            ai_response = get_ai_response(query)
             print(f"\nCHLORO: {ai_response}")
             _safe_speak(ai_response)
 

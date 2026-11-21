@@ -23,6 +23,14 @@ sys.modules["ears"]          = MagicMock()
 sys.modules["voice"]         = MagicMock()
 sys.modules["eye"]           = MagicMock()
 sys.modules["google_agent"]  = MagicMock()
+sys.modules["ui_linker"]     = MagicMock()
+
+
+class FakeChloroError(Exception):
+    pass
+
+
+sys.modules["brain"].ChloroError = FakeChloroError
 
 # Now safe to import main
 import main as M
@@ -48,7 +56,6 @@ def reset_state():
         "active_interviews"  : ["Job A", "Job B"],
         "pending_follow_ups" : 0,
         "last_sync_time"     : "Never",
-        "last_vision_frame"  : None,
     })
 
 # ─────────────────────────────────────────────
@@ -118,6 +125,42 @@ class TestVoiceWorker(unittest.TestCase):
         t.join(timeout=1)
         self.assertFalse(t.is_alive(), "Voice worker should exit when shutdown_event is set")
 
+    def test_worker_flags_speaking_around_speech(self):
+        events = []
+        with patch.object(M, "speak", side_effect=lambda text: events.append("speak")):
+            with patch.object(M, "set_speaking", side_effect=events.append):
+                M.speak_queue.put("Test line.")
+                t = threading.Thread(target=M.voice_worker, daemon=True)
+                t.start()
+                time.sleep(0.3)
+                M.shutdown_event.set()
+                t.join(timeout=1)
+        self.assertEqual(events, [True, "speak", False])
+
+    def test_worker_clears_speaking_when_speak_fails(self):
+        flags = []
+        with patch.object(M, "speak", side_effect=RuntimeError("no audio device")):
+            with patch.object(M, "set_speaking", side_effect=flags.append):
+                M.speak_queue.put("Test line.")
+                t = threading.Thread(target=M.voice_worker, daemon=True)
+                t.start()
+                time.sleep(0.3)
+                M.shutdown_event.set()
+                t.join(timeout=1)
+        self.assertEqual(flags, [True, False])
+
+    def test_hud_answers_while_speaking(self):
+        events = []
+        with patch.object(M, "speak", side_effect=lambda text: events.append("speak")):
+            with patch.object(M, "set_chloro_ui_state", side_effect=events.append):
+                M.speak_queue.put("Test line.")
+                t = threading.Thread(target=M.voice_worker, daemon=True)
+                t.start()
+                time.sleep(0.3)
+                M.shutdown_event.set()
+                t.join(timeout=1)
+        self.assertEqual(events, ["answering", "speak", "listening"])
+
 
 class TestConversationHistory(unittest.TestCase):
     """Tests for conversation history deque."""
@@ -151,51 +194,73 @@ class TestConversationHistory(unittest.TestCase):
         self.assertIn("newest", contents)
 
 
-class TestAskWithRetry(unittest.TestCase):
-    """Tests for retry logic and history injection in ask_with_retry()."""
+class TestGetAiResponse(unittest.TestCase):
+    """Tests for how get_ai_response() passes history and records turns."""
 
     def setUp(self):
         reset_state()
 
-    def test_returns_response_on_first_try(self):
+    def test_returns_response_and_records_turn(self):
         with patch.object(M, "ask_chloro", return_value="I'm here Sir."):
-            result = M.ask_with_retry("Hello")
+            result = M.get_ai_response("Hello")
         self.assertEqual(result, "I'm here Sir.")
+        self.assertEqual(list(M.conversation_history), [
+            {"role": "user",      "content": "Hello"},
+            {"role": "assistant", "content": "I'm here Sir."},
+        ])
 
-    def test_retries_on_empty_response(self):
-        responses = ["", "", "Got it on third try."]
-        with patch.object(M, "ask_chloro", side_effect=responses):
-            with patch.object(M.time, "sleep"):
-                result = M.ask_with_retry("Retry test")
-        self.assertEqual(result, "Got it on third try.")
-
-    def test_retries_on_exception(self):
-        with patch.object(M, "ask_chloro", side_effect=[Exception("API down"), Exception("still down"), "Recovered."]):
-            with patch.object(M.time, "sleep"):
-                result = M.ask_with_retry("Exception test")
-        self.assertEqual(result, "Recovered.")
-
-    def test_returns_fallback_after_max_retries(self):
-        with patch.object(M, "ask_chloro", side_effect=Exception("always fails")):
-            with patch.object(M.time, "sleep"):
-                result = M.ask_with_retry("Will fail")
-        self.assertIn("could not process", result.lower())
-
-    def test_history_injected_into_query(self):
+    def test_query_reaches_brain_without_header_or_history(self):
+        """Regression: the local app launcher only matches the raw text of the query."""
         M.conversation_history.append({"role": "user",      "content": "What time is it?"})
         M.conversation_history.append({"role": "assistant", "content": "It's 9 AM Sir."})
 
-        captured = []
-        def capture(q):
-            captured.append(q)
-            return "Noted."
+        with patch.object(M, "ask_chloro", return_value="Noted.") as ask:
+            M.get_ai_response("open spotify")
 
-        with patch.object(M, "ask_chloro", side_effect=capture):
-            M.ask_with_retry("And now?")
+        self.assertEqual(ask.call_args.args, ("open spotify",))
 
-        self.assertTrue(any("What time is it?" in c for c in captured),
-                        "History should be injected into the query")
-        self.assertTrue(any("It's 9 AM Sir." in c for c in captured))
+    def test_history_passed_as_structured_turns(self):
+        M.conversation_history.append({"role": "user",      "content": "What time is it?"})
+        M.conversation_history.append({"role": "assistant", "content": "It's 9 AM Sir."})
+
+        with patch.object(M, "ask_chloro", return_value="Noted.") as ask:
+            M.get_ai_response("And now?")
+
+        self.assertEqual(ask.call_args.kwargs["history"], [
+            {"role": "user",      "content": "What time is it?"},
+            {"role": "assistant", "content": "It's 9 AM Sir."},
+        ])
+
+    def test_context_sent_but_not_stored(self):
+        with patch.object(M, "ask_chloro", return_value="Noted.") as ask:
+            M.get_ai_response("Hello")
+
+        self.assertIn("SYSTEM METRICS", ask.call_args.kwargs["context"])
+        self.assertNotIn("SYSTEM METRICS", str(list(M.conversation_history)))
+
+    def test_failed_turn_is_spoken_but_not_stored(self):
+        error = FakeChloroError("I can't reach Ollama, Sir. Please make sure it is running.")
+        with patch.object(M, "ask_chloro", side_effect=error):
+            result = M.get_ai_response("Hello")
+
+        self.assertEqual(result, "I can't reach Ollama, Sir. Please make sure it is running.")
+        self.assertEqual(len(M.conversation_history), 0)
+
+    def test_hud_thinks_during_the_call(self):
+        for outcome in ("Noted.", FakeChloroError("boom")):
+            with self.subTest(outcome=outcome):
+                events = []
+
+                def ask(*args, **kwargs):
+                    events.append("ask")
+                    if isinstance(outcome, Exception):
+                        raise outcome
+                    return outcome
+
+                with patch.object(M, "ask_chloro", side_effect=ask):
+                    with patch.object(M, "set_chloro_ui_state", side_effect=events.append):
+                        M.get_ai_response("Hello")
+                self.assertEqual(events, ["thinking", "ask", "listening"])
 
 
 class TestHandleCommand(unittest.TestCase):
