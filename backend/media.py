@@ -19,6 +19,19 @@ VK_MEDIA_NEXT_TRACK = 0xB0
 VK_MEDIA_PREV_TRACK = 0xB1
 VK_MEDIA_PLAY_PAUSE = 0xB3
 VK_MENU = 0x12
+VK_VOLUME_MUTE = 0xAD
+VK_VOLUME_DOWN = 0xAE
+VK_VOLUME_UP = 0xAF
+
+# Each volume key press moves Windows' volume by 2%
+VOLUME_STEP_PRESSES = 5  # so "volume up" is +10%
+SET_VOLUME_RE  = re.compile(r"\bvolume (?:to |at )?(\d{1,3})(?: ?%| percent)?\b")
+VOLUME_UP_RE   = re.compile(r"\b(?:volume up|louder|turn (?:it|the volume|the sound|the music) up|turn up the (?:volume|sound|music)"
+                            r"|(?:raise|increase) the (?:volume|sound))\b")
+VOLUME_DOWN_RE = re.compile(r"\b(?:volume down|quieter|softer|turn (?:it|the volume|the sound|the music) down"
+                            r"|turn down the (?:volume|sound|music)|(?:lower|decrease|reduce) the (?:volume|sound))\b")
+# Plain "mute" is main.py's command to silence Chloro's voice, so the PC's sound needs a word after it
+SOUND_MUTE_RE  = re.compile(r"\b(un)?mute (?:the )?(?:sound|volume|audio|pc|computer|speakers)\b")
 
 POLITE = r"^(?:(?:can|could|would) you |please |hey )*"
 NOW_PLAYING_RE = re.compile(r"\b(?:what(?:'s| is) playing|what song|current song|what am i listening|who sings)\b")
@@ -84,10 +97,6 @@ def now_playing() -> str | None:
     title = spotify_title()
     return title if title and not PAUSED_TITLES.match(title) else None
 
-def playMusic() -> str | None:
-    """Plays music on Spotify."""
-    _press(VK_MEDIA_PLAY_PAUSE)
-    return "Resuming, Sir."
 
 def _show_spotify():
     """
@@ -109,6 +118,32 @@ def _show_spotify():
         pass  # the search still happened, just behind other windows
 
 
+def _volume_answer(q: str) -> str | None:
+    """The PC's volume, through the same volume keys as a keyboard's."""
+    level = SET_VOLUME_RE.search(q)
+    if level:
+        presses = min(int(level.group(1)), 100) // 2
+        for _ in range(50):  # down to 0%: Windows can't be asked for the current level without extra packages
+            _press(VK_VOLUME_DOWN)
+        for _ in range(presses):
+            _press(VK_VOLUME_UP)
+        return f"Volume set to {presses * 2} percent, Sir."
+    if VOLUME_UP_RE.search(q):
+        for _ in range(VOLUME_STEP_PRESSES):
+            _press(VK_VOLUME_UP)
+        return "Turning it up, Sir."
+    if VOLUME_DOWN_RE.search(q):
+        for _ in range(VOLUME_STEP_PRESSES):
+            _press(VK_VOLUME_DOWN)
+        return "Turning it down, Sir."
+    mute = SOUND_MUTE_RE.search(q)
+    if mute:
+        # shortcut: the mute key toggles, so "mute the sound" while already muted unmutes; reading the state needs pycaw
+        _press(VK_VOLUME_MUTE)
+        return "Unmuting the sound, Sir." if mute.group(1) else "Muting the sound, Sir."
+    return None
+
+
 def _command(q: str) -> str | None:
     words = set(re.findall(r"[a-z]+", q))
     for name, triggers in COMMANDS:
@@ -127,6 +162,10 @@ def media_answer(question: str) -> str | None:
             return "Spotify isn't open, Sir."
         song = now_playing()
         return f"You're listening to {song}, Sir." if song else "Spotify is paused right now, Sir."
+
+    volume = _volume_answer(q)
+    if volume:
+        return volume
 
     command = _command(q)
     if command and spotify_title() is None:

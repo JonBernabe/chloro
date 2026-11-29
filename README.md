@@ -32,6 +32,8 @@ To open an app, say or type "open" and its name, for example "open discord" or "
 
 For Spotify, say things like "pause", "resume playing", "next song", "go back" or "what's playing?". Say "pause", not "stop": "stop" on its own shuts Chloro down. "Play" plus a song or artist opens a Spotify search for it in front of your other windows, and you press play. With Spotify Premium you can connect Chloro to Spotify (below), and then "play use somebody" or "play kings of leon" starts the music straight away.
 
+For the PC's volume, say "volume up", "turn it down", "louder", "set volume to 30" or "mute the sound". Plain "mute" only silences Chloro's own voice.
+
 Chloro also looks things up online for free, with no accounts or API keys: "what's the news?" or "news about the typhoon" reads the latest headlines, "will it rain tomorrow?" or "weather in Tokyo" checks the forecast, and questions like "who is the current president of the Philippines?" check Wikipedia. Everyday questions skip the lookup, so they stay fast.
 
 ## Spotify (Premium)

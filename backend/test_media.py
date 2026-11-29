@@ -116,6 +116,41 @@ class TestControls(MediaCase):
         self.assertEqual(self.pressed, [])
 
 
+class TestVolume(MediaCase):
+    def test_up_and_down_move_ten_percent(self):
+        for question in ("volume up", "turn it up", "louder please", "can you increase the volume"):
+            with self.subTest(question=question):
+                self.pressed.clear()
+                self.assertEqual(self.ask(question), "Turning it up, Sir.")
+                self.assertEqual(self.pressed, [media.VK_VOLUME_UP] * 5)
+        for question in ("volume down", "turn the music down", "quieter", "lower the volume"):
+            with self.subTest(question=question):
+                self.pressed.clear()
+                self.assertEqual(self.ask(question), "Turning it down, Sir.")
+                self.assertEqual(self.pressed, [media.VK_VOLUME_DOWN] * 5)
+
+    def test_set_an_exact_level(self):
+        self.assertEqual(self.ask("set volume to 30"), "Volume set to 30 percent, Sir.")
+        self.assertEqual(self.pressed, [media.VK_VOLUME_DOWN] * 50 + [media.VK_VOLUME_UP] * 15)
+        self.pressed.clear()
+        self.assertEqual(self.ask("volume 250 percent"), "Volume set to 100 percent, Sir.")
+        self.assertEqual(self.pressed.count(media.VK_VOLUME_UP), 50)
+
+    def test_mute_the_sound(self):
+        self.assertEqual(self.ask("mute the sound"), "Muting the sound, Sir.")
+        self.assertEqual(self.ask("unmute the pc"), "Unmuting the sound, Sir.")
+        self.assertEqual(self.pressed, [media.VK_VOLUME_MUTE] * 2)
+
+    def test_not_volume_requests(self):
+        # Plain "mute" silences Chloro's voice in main.py; "turn up" alone isn't about sound
+        for question in ("mute", "turn up the heat", "what is a volume in math", "play kings of leon"):
+            with self.subTest(question=question):
+                self.pressed.clear()
+                self.ask(question)
+                self.assertNotIn(media.VK_VOLUME_UP, self.pressed)
+                self.assertNotIn(media.VK_VOLUME_MUTE, self.pressed)
+
+
 class TestPlaySearch(MediaCase):
     def test_play_opens_a_spotify_search(self):
         self.assertEqual(self.ask("play kings of leons on spotify any song"),
