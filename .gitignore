@@ -37,3 +37,6 @@ backend/credentials.json
 backend/token.pickle
 # Chloro's memory of your chats (private, stays on this PC)
 memory/
+
+# Spotify sign-in token (private)
+backend/spotify_token.json

@@ -20,19 +20,19 @@ from memory import recent_turns, save_turn
 # CONSTANTS
 # ─────────────────────────────────────────────
 
-EMAIL_POLL_INTERVAL     = 60        # seconds between Gmail + Sheets sync
-MAX_HISTORY_TURNS       = 10        # conversation turns kept in RAM buffer
-SPEAK_QUEUE_MAXSIZE     = 5         # max queued voice lines before dropping
+EMAIL_POLL_INTERVAL     = 60        
+MAX_HISTORY_TURNS       = 10        
+SPEAK_QUEUE_MAXSIZE     = 5         
 
 EXIT_KEYWORDS = {"exit", "quit", "goodbye", "shutdown", "stop","kill", "terminate", "close", "bye", "farewell"}
 
 COMMAND_MAP = {
-    "status"        : "status",     # print system state
-    "clear history" : "clear",      # wipe conversation buffer
-    "mute"          : "mute",       # silence voice output
-    "unmute"        : "unmute",     # restore voice output
-    "help"          : "help",       # list commands
-    "job status"    : "jobs",       # speak live job application summary
+    "status"        : "status",   
+    "clear history" : "clear",     
+    "mute"          : "mute",       
+    "unmute"        : "unmute",    
+    "help"          : "help",     
+    "job status"    : "jobs",       
 }
 
 # ─────────────────────────────────────────────

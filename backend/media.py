@@ -13,6 +13,8 @@ import win32con
 import win32gui
 import win32process
 
+import spotify_api
+
 VK_MEDIA_NEXT_TRACK = 0xB0
 VK_MEDIA_PREV_TRACK = 0xB1
 VK_MEDIA_PLAY_PAUSE = 0xB3
@@ -82,6 +84,10 @@ def now_playing() -> str | None:
     title = spotify_title()
     return title if title and not PAUSED_TITLES.match(title) else None
 
+def playMusic() -> str | None:
+    """Plays music on Spotify."""
+    _press(VK_MEDIA_PLAY_PAUSE)
+    return "Resuming, Sir."
 
 def _show_spotify():
     """
@@ -147,7 +153,11 @@ def media_answer(question: str) -> str | None:
         song = re.sub(r"\s+", " ", NOT_THE_SONG.sub(" ", play.group(1))).strip()
         if not song:
             return None
-        # shortcut: opens a search instead of starting the song; Spotify's Web API could start it directly
+        # Signed in to Spotify's API (spotify_api.py), the song starts; otherwise, or offline, a search opens
+        if spotify_api.connected():
+            reply = spotify_api.play(song)
+            if reply:
+                return reply
         try:
             os.startfile(f"spotify:search:{urllib.parse.quote(song)}")
         except OSError:

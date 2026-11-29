@@ -30,9 +30,26 @@ Type at any time, or speak with "Chloro" in the sentence, for example "Chloro, w
 
 To open an app, say or type "open" and its name, for example "open discord" or "can you launch steam?". Chloro can open any app in your Start menu, Store apps included, without asking the model. "Close" plus the name ("close spotify", "can you close vs code?") closes it the way the X button does, so an app with unsaved work can still ask you to save.
 
-For Spotify, say things like "pause", "resume playing", "next song", "go back" or "what's playing?". Say "pause", not "stop": "stop" on its own shuts Chloro down. "Play" plus a song or artist opens a Spotify search for it in front of your other windows, and you press play.
+For Spotify, say things like "pause", "resume playing", "next song", "go back" or "what's playing?". Say "pause", not "stop": "stop" on its own shuts Chloro down. "Play" plus a song or artist opens a Spotify search for it in front of your other windows, and you press play. With Spotify Premium you can connect Chloro to Spotify (below), and then "play use somebody" or "play kings of leon" starts the music straight away.
 
 Chloro also looks things up online for free, with no accounts or API keys: "what's the news?" or "news about the typhoon" reads the latest headlines, "will it rain tomorrow?" or "weather in Tokyo" checks the forecast, and questions like "who is the current president of the Philippines?" check Wikipedia. Everyday questions skip the lookup, so they stay fast.
+
+## Spotify (Premium)
+
+Connecting is free but needs Spotify Premium, because Spotify only lets apps start songs for Premium accounts. You do this once:
+
+1. Go to developer.spotify.com/dashboard and sign in with your Spotify account.
+2. Click **Create app**. Any name and description work, for example "Chloro". Accept the terms. If it asks which APIs you'll use, pick **Web API**.
+3. In the app's settings, add this Redirect URI exactly, then save: `http://127.0.0.1:8888/callback`
+4. Copy the app's **Client ID** into `.env`. No client secret is needed.
+
+   ```
+   SPOTIFY_CLIENT_ID=your-client-id
+   ```
+
+5. Sign in: `.venv\Scripts\python backend\spotify_api.py`. A browser opens; press **Agree**.
+
+Spotify has to be open on one of your devices when you ask. The sign-in lasts about 6 months. When it runs out, Chloro tells you, and you run step 5 again. The sign-in token is saved in `backend/spotify_token.json`, which Git ignores.
 
 ## Memory
 
@@ -94,6 +111,7 @@ Create a `.env` file in the project root (Git ignores it) to change the defaults
 | `CHLORO_TOKEN` | none | Password for the phone link. The link stays off without it |
 | `CHLORO_PC_URL` | none | Phone only: the PC's address, for example `http://192.168.1.20:18790` |
 | `CHLORO_PHONE_MODEL` | `gemma3:1b` | Phone only: the model it uses away from home |
+| `SPOTIFY_CLIENT_ID` | none | Your Spotify app's Client ID, so "play" starts songs (Premium) |
 
 ## Tests
 

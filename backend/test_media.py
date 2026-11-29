@@ -4,10 +4,20 @@ Spotify's window and the media keys are faked, so nothing plays or opens.
 Run with: python -m unittest test_media
 """
 
+import json
+import os
+import shutil
+import socket
+import tempfile
+import threading
 import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
 from unittest.mock import patch
 
 import media
+import spotify_api
 
 
 class MediaCase(unittest.TestCase):
@@ -25,6 +35,10 @@ class MediaCase(unittest.TestCase):
             self.addCleanup(patcher.stop)
         patcher = patch.object(media.os, "startfile", side_effect=self.opened.append)
         patcher.start()
+        self.addCleanup(patcher.stop)
+        # Not signed in to Spotify's API unless a test says so
+        patcher = patch.object(media.spotify_api, "connected", return_value=False)
+        self.connected = patcher.start()
         self.addCleanup(patcher.stop)
 
     def ask(self, question):
@@ -126,6 +140,126 @@ class TestPlaySearch(MediaCase):
                 self.assertIsNone(self.ask(question))
         self.assertEqual(self.pressed, [])
         self.assertEqual(self.opened, [])
+
+
+class TestPlayWithSpotifyApi(MediaCase):
+    def test_signed_in_plays_the_song_instead_of_searching(self):
+        self.connected.return_value = True
+        with patch.object(media.spotify_api, "play", return_value="Playing Use Somebody by Kings of Leon, Sir.") as play:
+            self.assertEqual(self.ask("play use somebody"), "Playing Use Somebody by Kings of Leon, Sir.")
+        play.assert_called_once_with("use somebody")
+        self.assertEqual(self.opened, [])
+
+    def test_api_unreachable_falls_back_to_a_search(self):
+        self.connected.return_value = True
+        with patch.object(media.spotify_api, "play", return_value=None):
+            self.assertIn("opened a Spotify search", self.ask("play kings of leon"))
+        self.assertEqual(self.opened, ["spotify:search:kings%20of%20leon"])
+
+
+class TestSpotifyApi(unittest.TestCase):
+    ARTIST = {"name": "Kings of Leon", "uri": "spotify:artist:kol"}
+    TRACK = {"name": "Use Somebody", "uri": "spotify:track:us", "artists": [{"name": "Kings of Leon"}]}
+
+    def setUp(self):
+        self.calls = []
+        self.devices = [{"id": "pc", "is_active": False}]
+        self.found = {"artists": {"items": [self.ARTIST]}, "tracks": {"items": [self.TRACK]}}
+
+        def fake_api(method, path, body=None, params=None):
+            self.calls.append((method, path, body, params))
+            return {"/search": self.found, "/me/player/devices": {"devices": self.devices}}.get(path, {})
+
+        patcher = patch.object(spotify_api, "_api", side_effect=fake_api)
+        self.api = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def played(self):
+        return [(body, params) for method, path, body, params in self.calls if path == "/me/player/play"]
+
+    def test_an_artist_name_plays_the_artist(self):
+        self.assertEqual(spotify_api.play("kings of leon"), "Playing Kings of Leon, Sir.")
+        self.assertEqual(self.played(), [({"context_uri": "spotify:artist:kol"}, {"device_id": "pc"})])
+
+    def test_anything_else_plays_the_top_song(self):
+        self.assertEqual(spotify_api.play("use somebody"), "Playing Use Somebody by Kings of Leon, Sir.")
+        self.assertEqual(self.played(), [({"uris": ["spotify:track:us"]}, {"device_id": "pc"})])
+
+    def test_prefers_the_device_already_playing(self):
+        self.devices = [{"id": "phone", "is_active": False}, {"id": "pc", "is_active": True}]
+        spotify_api.play("use somebody")
+        self.assertEqual(self.played()[0][1], {"device_id": "pc"})
+
+    def test_nothing_found_or_no_device(self):
+        self.found = {"artists": {"items": []}, "tracks": {"items": []}}
+        self.assertEqual(spotify_api.play("zzqx"), "I couldn't find zzqx on Spotify, Sir.")
+        self.found = {"artists": {"items": [self.ARTIST]}, "tracks": {"items": [self.TRACK]}}
+        self.devices = []
+        self.assertIn("isn't open on any of your devices", spotify_api.play("use somebody"))
+        self.assertEqual(self.played(), [])
+
+    def test_spotify_errors_are_spoken_plainly(self):
+        for code, expected in ((401, "sign-in has expired"), (403, "needs Spotify Premium"), (404, "isn't open")):
+            with self.subTest(code=code):
+                self.api.side_effect = urllib.error.HTTPError("url", code, "error", {}, None)
+                self.assertIn(expected, spotify_api.play("use somebody"))
+
+    def test_six_month_sign_in_expiry_says_so_instead_of_silently_searching(self):
+        self.api.side_effect = urllib.error.HTTPError("https://accounts.spotify.com/api/token", 400, "invalid_grant", {}, None)
+        self.assertIn("sign-in has expired", spotify_api.play("use somebody"))
+
+    def test_offline_returns_none_so_chloro_searches_instead(self):
+        self.api.side_effect = urllib.error.URLError("offline")
+        self.assertIsNone(spotify_api.play("use somebody"))
+
+
+class TestSpotifySignIn(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder)
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        for name, value in (("TOKEN_FILE", os.path.join(folder, "token.json")), ("LOGIN_PORT", port)):
+            patcher = patch.object(spotify_api, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        env = patch.dict(os.environ, {"SPOTIFY_CLIENT_ID": "test-client"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def browser_returns(self, state=None):
+        """Pretends to be the browser: Spotify redirects back to Chloro with a code."""
+        def open_browser(url):
+            sent_state = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["state"][0]
+            query = urllib.parse.urlencode({"code": "abc", "state": state or sent_state})
+            threading.Timer(0.2, urllib.request.urlopen,
+                            [f"http://127.0.0.1:{spotify_api.LOGIN_PORT}/callback?{query}"]).start()
+        return patch.object(spotify_api.webbrowser, "open", side_effect=open_browser)
+
+    def test_sign_in_saves_the_token(self):
+        token = {"access_token": "a1", "refresh_token": "r1", "expires_in": 3600}
+        with self.browser_returns(), patch.object(spotify_api, "_token_request", return_value=dict(token)) as exchange, \
+                patch("builtins.print"):
+            spotify_api.login()
+        self.assertEqual(exchange.call_args[0][0]["code"], "abc")
+        self.assertTrue(spotify_api.connected())
+        self.assertEqual(spotify_api._access_token(), "a1")
+
+    def test_a_reply_from_someone_else_is_refused(self):
+        with self.browser_returns(state="forged"), patch.object(spotify_api, "_token_request") as exchange, \
+                patch("builtins.print"), self.assertRaises(SystemExit):
+            spotify_api.login()
+        exchange.assert_not_called()
+        self.assertFalse(spotify_api.connected())
+
+    def test_expired_token_is_renewed_and_keeps_its_refresh_token(self):
+        with open(spotify_api.TOKEN_FILE, "w") as f:
+            json.dump({"access_token": "old", "refresh_token": "r1", "expires_at": 0}, f)
+        with patch.object(spotify_api, "_token_request", return_value={"access_token": "new", "expires_in": 3600}):
+            self.assertEqual(spotify_api._access_token(), "new")
+        with open(spotify_api.TOKEN_FILE) as f:
+            self.assertEqual(json.load(f)["refresh_token"], "r1")
 
 
 class TestSpotifyWindow(unittest.TestCase):
