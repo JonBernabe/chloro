@@ -1,125 +1,237 @@
-## Special Note
+# CHLORO
 
-CHLORO is a locally hosted AI assistant built on a free local model (through Ollama) and open-source AI projects. The goal of this project is to create a customizable, self-hosted AI assistant inspired by Jarvis.
+**A voice assistant in the style of Jarvis that runs on your own PC and phone.** You can talk or type to it. It opens and closes apps, controls Spotify and the PC's volume, gets news, weather and Wikipedia facts, can look through your webcam, and remembers your past chats. It runs on a free local model through [Ollama](https://ollama.com), so it needs no paid API keys and your conversations stay on your computer.
 
-The project is actively evolving, and I am always looking for ways to improve it. If you have recommendations for repositories, forks, integrations, or features that could enhance CHLORO, feel free to share them through issues or pull requests.
+![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
+![Ollama](https://img.shields.io/badge/LLM-Ollama%20%C2%B7%20gemma3-000000)
+![Windows](https://img.shields.io/badge/PC-Windows-0078D6?logo=windows&logoColor=white)
+![Android](<https://img.shields.io/badge/Phone-Android%20(Termux)-3DDC84?logo=android&logoColor=white>)
+![Tests](https://img.shields.io/badge/tests-unittest-brightgreen)
 
-## Setup (Windows)
+<!-- Add a screenshot or GIF of the HUD here, e.g.:
+![Chloro HUD](docs/hud.png)
+-->
 
-1. Create the environment and install the packages:
+---
 
-   ```
-   python -m venv .venv
-   .venv\Scripts\python -m pip install -r requirements.txt
-   ```
+## Highlights
 
-2. Install Ollama from ollama.com/download. It runs in the background after install. Then download the model (about 3.3 GB, free, runs on your CPU):
+- **Local model.** Answers come from `gemma3:4b` running on your CPU through Ollama. There's no OpenAI or Anthropic bill, and chats are kept on your own machine.
+- **Commands skip the model.** "Open Discord", "next song" or "volume to 30" are handled by Chloro's own code before the model is ever asked, so they happen instantly and the model can't misunderstand them.
+- **Voice with a wake word.** It only answers speech that includes "Chloro", so the TV doesn't set it off. It also ignores the mic while it's talking, so it never hears itself and replies to its own voice.
+- **Memory that lasts.** Every chat is saved locally. After a restart it picks up the last 10 exchanges, and it pulls in older chats that share words with your question. You can also teach it lasting facts ("remember that…").
+- **Live info without accounts.** News comes from Google News RSS, weather from Open-Meteo and facts from Wikipedia. These are only fetched when a question needs them.
+- **Vision.** Ask Chloro to look and it sends the latest webcam frame to the model.
+- **Phone client.** At home, an Android phone (Termux) sends questions to the PC over Wi-Fi with a token. Away from home it falls back to a smaller model running on the phone.
+- **Job-hunt briefing.** It checks Gmail for recruiter replies (filtering out promos and automated alerts), reads a Google Sheet that tracks job applications, and tells you what's new.
 
-   ```
-   ollama pull gemma3:4b
-   ```
+## Architecture
 
-3. Optional, for Gmail and Sheets: put your Google OAuth client file at `backend/credentials.json`. The first run opens a browser to sign in. Without it, Chloro still runs and logs that the sync is unavailable.
+```mermaid
+flowchart LR
+    subgraph Inputs
+        MIC["🎤 Mic<br/>ears.py<br/>(wake word)"]
+        HUD["🖥️ HUD<br/>frontend/app.py<br/>(Tkinter orb + chat)"]
+        CON["⌨️ Console"]
+        PHONE["📱 Phone<br/>chloro_phone.py"]
+    end
 
-## Run
+    MAIN["main.py<br/>input loop · history · threads"]
 
-- `chloro.bat` starts the HUD and the assistant. The HUD shows the conversation under the orb: type in its box and press Enter or Send, or type in the console. Drag the orb to move the HUD, and right-click it to close it. The HUD also closes when Chloro shuts down.
-- For the Google briefing on its own, run `.venv\Scripts\python backend\briefing.py`.
+    subgraph Brain["brain.py — ask_chloro()"]
+        direction TB
+        MEM["memory.py<br/>remember / forget"]
+        APPS["App launcher<br/>open / close"]
+        MEDIA["media.py + spotify_api.py<br/>Spotify · volume"]
+        NEWS["web.py<br/>news"]
+        LLM["Ollama · gemma3:4b<br/>+ memory recall<br/>+ live info<br/>+ webcam frame"]
+        MEM --> APPS --> MEDIA --> NEWS --> LLM
+    end
 
-Type at any time, or speak with "Chloro" in the sentence, for example "Chloro, what's my job status?". Speech without the wake word is ignored. Type `help` for the built-in commands, or say "Chloro, exit" to quit.
+    VOICE["🔊 voice.py<br/>Piper TTS"]
+    GOOGLE["google_agent.py<br/>Gmail + Sheets"]
 
-To open an app, say or type "open" and its name, for example "open discord" or "can you launch steam?". Chloro can open any app in your Start menu, Store apps included, without asking the model. "Close" plus the name ("close spotify", "can you close vs code?") closes it the way the X button does, so an app with unsaved work can still ask you to save.
+    MIC --> MAIN
+    CON --> MAIN
+    HUD -- "TCP 127.0.0.1:18789" --> MAIN
+    PHONE -- "HTTP :18790 + token" --> MAIN
+    MAIN --> Brain
+    Brain --> MAIN
+    MAIN --> VOICE
+    MAIN -- "TCP 127.0.0.1:18788" --> HUD
+    GOOGLE -. "background thread" .-> MAIN
+```
 
-For Spotify, say things like "pause", "resume playing", "next song", "go back" or "what's playing?". Say "pause", not "stop": "stop" on its own shuts Chloro down. "Play" plus a song or artist opens a Spotify search for it in front of your other windows, and you press play. With Spotify Premium you can connect Chloro to Spotify (below), and then "play use somebody" or "play kings of leon" starts the music straight away.
+**How a request is handled:** `ask_chloro()` tries the cheap, predictable handlers first: memory commands, then apps, then Spotify and volume, then news. The first one that recognizes the request answers it. Only if none of them match does the question go to the model. The model gets the system prompt, the recent conversation, related memories and live info (weather or Wikipedia) when the question needs them, and a webcam snapshot when you ask it to look.
 
-For the PC's volume, say "volume up", "turn it down", "louder", "set volume to 30" or "mute the sound". Plain "mute" only silences Chloro's own voice.
+**Threads:** `main.py` runs the console reader, the voice worker (a queue, so speaking never blocks listening), the Gmail/Sheets monitor and the webcam on separate background threads. The main loop handles typed input first, then voice.
 
-Chloro also looks things up online for free, with no accounts or API keys: "what's the news?" or "news about the typhoon" reads the latest headlines, "will it rain tomorrow?" or "weather in Tokyo" checks the forecast, and questions like "who is the current president of the Philippines?" check Wikipedia. Everyday questions skip the lookup, so they stay fast.
+## Design decisions
+
+| Decision                                                    | Why                                                                                                                                                                                                               |
+| ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Handle commands in code before the model                    | A 4B model is slow on a CPU and sometimes claims it did things it can't do. Code answers instantly and always behaves the same way. The system prompt also tells the model never to claim it performed an action. |
+| Wake word plus a mic guard after speaking                   | Without them, Chloro answers the TV and its own voice in an endless loop.                                                                                                                                         |
+| Memory in a JSONL file, matched by shared words             | It's easy to inspect and delete, and a crash halfway through a write only loses one line. Shared-word matching works fine up to thousands of chats, and embeddings are the next step after that.                  |
+| Phone link uses a token compared with `hmac.compare_digest` | Anyone on the Wi-Fi could reach that port, and it can open and close apps on the PC. The link stays off unless `CHLORO_TOKEN` is set.                                                                             |
+| HUD sockets bind to `127.0.0.1` only                        | Nothing else on the network can type into Chloro.                                                                                                                                                                 |
+| Free, keyless data sources                                  | Anyone can clone it and run it without signing up for anything.                                                                                                                                                   |
+
+## Tech stack
+
+| Area            | Tools                                                                                           |
+| --------------- | ----------------------------------------------------------------------------------------------- |
+| Language model  | Ollama (`gemma3:4b` on PC, `gemma3:1b` on phone)                                                |
+| Speech in / out | SpeechRecognition + PyAudio / Piper TTS (`en_US-amy-medium`) + pygame                           |
+| Vision          | OpenCV                                                                                          |
+| HUD             | Tkinter, talking to the backend over local TCP sockets                                          |
+| Windows control | pywin32 (windows, processes, media keys)                                                        |
+| Integrations    | Spotify Web API (OAuth PKCE), Gmail + Google Sheets API, Google News RSS, Open-Meteo, Wikipedia |
+| Phone           | Termux + Termux:API                                                                             |
+| Tests           | `unittest`                                                                                      |
+
+## Project structure
+
+```
+chloro/
+├── chloro.bat            # starts the HUD and the backend
+├── backend/
+│   ├── main.py           # input loop, conversation history, background threads, commands
+│   ├── brain.py          # request routing, app launcher, Ollama call
+│   ├── memory.py         # chat log, recall, remembered facts
+│   ├── media.py          # Spotify window control, PC volume
+│   ├── spotify_api.py    # Spotify Web API sign-in and playback (Premium)
+│   ├── web.py            # news, weather, Wikipedia
+│   ├── ears.py           # microphone + wake word
+│   ├── voice.py          # Piper text-to-speech
+│   ├── eye.py            # webcam frames
+│   ├── remote.py         # HTTP endpoint for the phone
+│   ├── ui_linker.py      # socket link to the HUD
+│   ├── google_agent.py   # Gmail + Sheets job tracking
+│   ├── briefing.py       # standalone Google briefing
+│   └── test_*.py         # unit tests
+├── frontend/
+│   └── app.py            # HUD: animated orb + chat panel
+└── phone/
+    └── chloro_phone.py   # Android client (PC link + offline fallback)
+```
+
+## Getting started (Windows)
+
+**Requirements:** Python 3.10+, about 12 GB of RAM for `gemma3:4b`, and a microphone (optional, since you can type instead).
+
+```bash
+git clone https://github.com/JonBernabe/chloro.git
+cd chloro
+python -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt
+```
+
+Install [Ollama](https://ollama.com/download) (it runs in the background), then download the model. It's about 3.3 GB and free:
+
+```bash
+ollama pull gemma3:4b
+```
+
+Run it:
+
+```bash
+chloro.bat
+```
+
+This opens the HUD and the assistant. Type in the HUD's box or the console, or say something with "Chloro" in it. Type `help` for the built-in commands. Drag the orb to move it, and right-click it to close it.
+
+**Optional:** put a Google OAuth client file at `backend/credentials.json` to turn on Gmail and Sheets. A browser opens to sign in the first time. Without the file, Chloro still runs and just logs that the sync is unavailable.
+
+## Things to try
+
+| Say or type                                         | What happens                                                                                                                       |
+| --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| "Chloro, open discord" / "close vs code"            | Opens any app in your Start menu (Store apps included). Closing works like the X button, so unsaved work can still ask you to save |
+| "Pause" · "next song" · "what's playing?"           | Spotify control. Say **pause**, not "stop", because "stop" on its own shuts Chloro down                                            |
+| "Play kings of leon"                                | Starts the music right away with Premium (see below). Without it, Chloro opens a Spotify search for it                             |
+| "Volume up" · "set volume to 30" · "mute the sound" | PC volume. Plain "mute" only silences Chloro's own voice                                                                           |
+| "What's the news?" · "news about the typhoon"       | Latest headlines                                                                                                                   |
+| "Will it rain tomorrow?" · "weather in Tokyo"       | Forecast                                                                                                                           |
+| "Who is the current president of the Philippines?"  | Wikipedia lookup                                                                                                                   |
+| "Remember that my dog is named Max"                 | Saved for good. "What do you remember about me?" lists the facts and "forget my dog" removes one                                   |
+| "Chloro, exit"                                      | Shuts down                                                                                                                         |
 
 ## Spotify (Premium)
 
-Connecting is free but needs Spotify Premium, because Spotify only lets apps start songs for Premium accounts. You do this once:
+Spotify only lets apps start songs for Premium accounts. You set this up once, and it's free:
 
-1. Go to developer.spotify.com/dashboard and sign in with your Spotify account.
-2. Click **Create app**. Any name and description work, for example "Chloro". Accept the terms. If it asks which APIs you'll use, pick **Web API**.
-3. In the app's settings, add this Redirect URI exactly, then save: `http://127.0.0.1:8888/callback`
-4. Copy the app's **Client ID** into `.env`. No client secret is needed.
-
+1. Create an app at [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard). Any name works. If it asks which API, choose **Web API**.
+2. Add this Redirect URI exactly: `http://127.0.0.1:8888/callback`
+3. Put the **Client ID** in `.env` (no client secret is needed):
    ```
    SPOTIFY_CLIENT_ID=your-client-id
    ```
+4. Sign in with `.venv\Scripts\python backend\spotify_api.py` and press **Agree**.
 
-5. Sign in: `.venv\Scripts\python backend\spotify_api.py`. A browser opens; press **Agree**.
-
-Spotify has to be open on one of your devices when you ask. The sign-in lasts about 6 months. When it runs out, Chloro tells you, and you run step 5 again. The sign-in token is saved in `backend/spotify_token.json`, which Git ignores.
-
-## Memory
-
-Chloro saves every chat to `memory/chats.jsonl` on your PC. Git ignores that folder, so your chats never reach GitHub. After a restart it picks up the last 10 exchanges, and for each question it recalls up to 3 older chats that share words with it. That's how "what kind of dog do I have?" can find something you mentioned days ago.
-
-To teach it something for good, say "remember that my favorite band is Kings of Leon". That's sent along with every question. "What do you remember about me?" lists what you've taught it, and "forget my favorite band" removes it. To wipe everything, delete the `memory` folder while Chloro is closed. The `clear history` command only clears the current conversation.
-
-The model itself doesn't change. This is memory, not training.
+Spotify has to be open on one of your devices. The sign-in lasts about 6 months, and Chloro tells you when to repeat step 4. The token is saved in `backend/spotify_token.json`, which Git ignores.
 
 ## Phone (Android)
 
-At home your phone talks to Chloro on the PC, so it gets everything: the bigger model, opening and closing apps, and Spotify. Away from home it answers with a small model on the phone, plus news, weather and Wikipedia.
+At home, the phone sends your questions to the PC, so it can do everything the PC can. Away from home it answers with a small model on the phone, plus news, weather and Wikipedia.
 
-On the PC:
+**On the PC:** add a long random password to `.env` and restart Chloro. It prints `Phone link listening on port 18790`. If Windows asks, allow Python on **Private networks** only.
 
-1. Add a password to `.env`, a long random one. Make one with `.venv\Scripts\python -c "import secrets; print(secrets.token_urlsafe(16))"`.
+```bash
+.venv\Scripts\python -c "import secrets; print(secrets.token_urlsafe(16))"
+```
 
-   ```
-   CHLORO_TOKEN=your-random-password
-   ```
+```
+CHLORO_TOKEN=your-random-password
+```
 
-2. Restart Chloro. It prints `Phone link listening on port 18790`. The first time, Windows asks whether Python can use the network: allow **Private networks** only.
+**On the phone:** install **Termux** and **Termux:API** from F-Droid (the Play Store versions are outdated). Then:
 
-On the phone:
+```bash
+pkg install python git ollama termux-api
+pip install python-dotenv
+git clone https://github.com/JonBernabe/chloro.git
+```
 
-1. Install **Termux** and **Termux:API** from F-Droid. The Play Store versions are outdated.
-2. In Termux:
+Create `chloro/.env` on the phone (`PC-IP` comes from running `ipconfig` on the PC):
 
-   ```
-   pkg install python git ollama termux-api
-   pip install python-dotenv
-   git clone <this repo's URL> chloro
-   ```
+```
+CHLORO_PC_URL=http://PC-IP:18790
+CHLORO_TOKEN=the same password as the PC
+CHLORO_CITY=Manila
+CHLORO_COUNTRY=PH
+```
 
-3. Create `chloro/.env` on the phone. `PC-IP` is the PC's local address, shown by `ipconfig` on the PC.
+For answers away from home, run `ollama serve &`, then `ollama pull gemma3:1b`. Phones with 8 GB of RAM or more can set `CHLORO_PHONE_MODEL=gemma3:4b`. Start the client with `python chloro/phone/chloro_phone.py`, and add `--voice` if you want to talk instead of type.
 
-   ```
-   CHLORO_PC_URL=http://PC-IP:18790
-   CHLORO_TOKEN=the same password as the PC
-   CHLORO_CITY=Manila
-   CHLORO_COUNTRY=PH
-   ```
+> The link is plain HTTP on your home Wi-Fi, protected by the token. To reach the PC from outside, use a private network such as Tailscale rather than opening the port to the internet.
 
-4. For answers away from home, start the phone's model: `ollama serve &`, then `ollama pull gemma3:1b`. A phone with 8 GB of RAM or more can use `CHLORO_PHONE_MODEL=gemma3:4b` instead.
-5. Run `python chloro/phone/chloro_phone.py`, or add `--voice` to talk instead of type.
+## Memory
 
-The link is plain HTTP on your home Wi-Fi, and the password keeps others on the network out. To reach the PC away from home, use a free private network such as Tailscale rather than opening the port to the internet.
+Chats are saved to `memory/chats.jsonl` and facts to `memory/facts.txt`. Git ignores the whole `memory/` folder. To wipe everything, delete that folder while Chloro is closed. The `clear history` command only clears the current conversation.
+
+The model itself never changes. This is memory, not training.
 
 ## Settings
 
-Create a `.env` file in the project root (Git ignores it) to change the defaults:
+Put these in a `.env` file in the project root (Git ignores it):
 
-| Name | Default | Purpose |
-| --- | --- | --- |
-| `CHLORO_MODEL` | `gemma3:4b` | Any Ollama model you have pulled. Pick one with vision if you want Chloro to see |
-| `CHLORO_TIMEOUT` | `120` | Seconds to wait for the model to answer |
-| `CHLORO_CITY` | none | City for "what's the weather?" when you don't name one |
-| `CHLORO_COUNTRY` | `US` | Two-letter country code for top headlines, for example `PH` |
-| `CHLORO_TOKEN` | none | Password for the phone link. The link stays off without it |
-| `CHLORO_PC_URL` | none | Phone only: the PC's address, for example `http://192.168.1.20:18790` |
-| `CHLORO_PHONE_MODEL` | `gemma3:1b` | Phone only: the model it uses away from home |
-| `SPOTIFY_CLIENT_ID` | none | Your Spotify app's Client ID, so "play" starts songs (Premium) |
+| Name                 | Default     | Purpose                                                                          |
+| -------------------- | ----------- | -------------------------------------------------------------------------------- |
+| `CHLORO_MODEL`       | `gemma3:4b` | Any Ollama model you've pulled. Choose one with vision if you want Chloro to see |
+| `CHLORO_TIMEOUT`     | `120`       | Seconds to wait for the model to answer                                          |
+| `CHLORO_CITY`        | none        | Default city for weather                                                         |
+| `CHLORO_COUNTRY`     | `US`        | Two-letter code for top headlines, e.g. `PH`                                     |
+| `CHLORO_TOKEN`       | none        | Password for the phone link. The link is off without it                          |
+| `CHLORO_PC_URL`      | none        | Phone only: the PC's address, e.g. `http://192.168.1.20:18790`                   |
+| `CHLORO_PHONE_MODEL` | `gemma3:1b` | Phone only: the model it uses away from home                                     |
+| `SPOTIFY_CLIENT_ID`  | none        | Lets "play" start songs (Premium)                                                |
 
 ## Tests
 
-Run these from `backend`, as separate commands:
+From `backend` (run each as its own command):
 
-```
+```bash
 ..\.venv\Scripts\python -m unittest test
 ..\.venv\Scripts\python -m unittest test_brain
 ..\.venv\Scripts\python -m unittest test_web
@@ -128,8 +240,28 @@ Run these from `backend`, as separate commands:
 ..\.venv\Scripts\python -m unittest test_memory
 ```
 
-And the HUD's tests, from `frontend`:
+From `frontend`:
 
-```
+```bash
 ..\.venv\Scripts\python -m unittest test_app
 ```
+
+## Limitations
+
+- The PC side only runs on Windows, because app control and media keys use pywin32.
+- Turning speech into text uses Google's free web speech service through SpeechRecognition, so voice input needs an internet connection. Typing works offline.
+- A 4B model on a CPU takes a few seconds per answer. Commands are instant because they skip the model.
+
+## Roadmap
+
+- [ ] **A body:** an Arduino sensor kit so Chloro can sense and react to the room
+- [ ] Recall memories by meaning (embeddings) instead of shared words
+- [ ] Turn speech into text offline (e.g. Whisper) so it can run with no internet at all
+
+## Contributing
+
+Chloro is a personal project that keeps evolving. If you know a repo, integration or feature that would make it better, open an issue or a pull request.
+
+---
+
+Built by [Jon Bernabe](https://github.com/JonBernabe).
