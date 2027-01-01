@@ -92,7 +92,7 @@ def check_job_emails(gmail_service) -> list[dict]:
             for h in headers:
                 if h['name'] == 'Subject': subject = h['value']
                 if h['name'] == 'From':    sender  = h['value']
-
+        
             sender_lower  = sender.lower()
             subject_lower = subject.lower()
 
@@ -113,13 +113,15 @@ def check_job_emails(gmail_service) -> list[dict]:
                     "subject" : subject,
                     "id"      : msg['id'],
                 })
+        return filtered_alerts
 
-        # Mark the whole scan read in one call so it doesn't loop on the next scan.
-        # Done last, so a scan that fails midway is retried instead of losing its alerts.
-        gmail_service.users().messages().batchModify(
-            userId='me',
-            body={'ids': [msg['id'] for msg in messages], 'removeLabelIds': ['UNREAD']}
-        ).execute()
+    except Exception as e:
+        print(f"[GOOGLE AGENT ERROR — Gmail]: {e}")
+        return []
+
+# ─────────────────────────────────────────────
+# SHEETS — JOB APPLICATION STATUS READER
+# ─────────────────────────────────────────────
 
         return filtered_alerts
 
