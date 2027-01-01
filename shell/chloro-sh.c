@@ -2,6 +2,7 @@
 #include <unistd.h>
 #include <sys/wait.h>
 #include <string.h>
+
 int is_allowed(const char *name){
 const char *allowed[] ={"df","date","uptime"};
 int count = 3;

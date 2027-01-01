@@ -40,3 +40,5 @@ memory/
 
 # Spotify sign-in token (private)
 backend/spotify_token.json
+shell/chloro-sh
+*.save

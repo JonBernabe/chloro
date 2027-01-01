@@ -16,6 +16,7 @@ from dotenv import load_dotenv
 from eye import get_snapshot_jpeg
 from media import POLITE, media_answer, process_path
 from memory import memory_answer, memory_context
+from shell import shell_answer
 from web import live_info, news_answer
 
 BASE_DIR     = os.path.dirname(os.path.abspath(__file__))
@@ -258,7 +259,8 @@ def ask_chloro(question: str, history: list[dict] = (), context: str = "") -> st
     """
     # Memory first, so "remember to start the oven" is saved instead of looking for an app called oven
     local_response = (memory_answer(question) or handle_local_action(question)
-                      or media_answer(question) or news_answer(question))
+                      or media_answer(question) or news_answer(question)
+                      or shell_answer(question))
     if local_response:
         return local_response
 
