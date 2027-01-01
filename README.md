@@ -252,12 +252,6 @@ From `frontend`:
 - Turning speech into text uses Google's free web speech service through SpeechRecognition, so voice input needs an internet connection. Typing works offline.
 - A 4B model on a CPU takes a few seconds per answer. Commands are instant because they skip the model.
 
-## Roadmap
-
-- [ ] **A body:** an Arduino sensor kit so Chloro can sense and react to the room
-- [ ] Recall memories by meaning (embeddings) instead of shared words
-- [ ] Turn speech into text offline (e.g. Whisper) so it can run with no internet at all
-
 ## Contributing
 
 Chloro is a personal project that keeps evolving. If you know a repo, integration or feature that would make it better, open an issue or a pull request.
