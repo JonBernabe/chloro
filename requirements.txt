@@ -7,3 +7,4 @@ piper-tts
 google-api-python-client
 google-auth-oauthlib
 pywin32
+groq
