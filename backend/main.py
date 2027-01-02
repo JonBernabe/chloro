@@ -14,7 +14,7 @@ from eye import vision
 from google_agent import get_google_services, check_job_emails, check_sheet_status
 from ui_linker import set_chloro_ui_state, show_chat, close_hud, listen_for_typing
 from remote import PORT as REMOTE_PORT, start_remote
-from memory import recent_turns, save_turn
+from memory import announced_emails, recent_turns, save_announced_email, save_turn
 
 # ─────────────────────────────────────────────
 # CONSTANTS
@@ -171,6 +171,8 @@ def email_monitor_worker():
         log.error(f"Failed initializing Google services: {e}")
         return
 
+    announced = announced_emails()  # saved on disk, so a restart doesn't repeat old alerts
+
     while not shutdown_event.is_set():
         try:
             # ── Gmail scan ──────────────────────────
@@ -197,14 +199,17 @@ def email_monitor_worker():
                 f"{len(sheet_data['interviewing'])} interviewing."
             )
 
-            # Announce new email alerts only when not mid-conversation
+            # Announce each email once, and only when not mid-conversation; the rest wait for the next scan
             for alert in notifications:
+                if alert["id"] in announced or not text_input_queue.empty():
+                    continue
                 sender       = alert.get("sender", "Unknown Sender")
                 subject      = alert.get("subject", "No Subject")
                 announcement = f"Notice Sir. You have a job alert from {sender} regarding: {subject}."
                 log.info(f"[EMAIL ALERT]: {announcement}")
-                if text_input_queue.empty():
-                    _safe_speak(announcement)
+                _safe_speak(announcement)
+                announced.add(alert["id"])
+                save_announced_email(alert["id"])
 
         except Exception as e:
             log.warning(f"Background sync warning: {e}")

@@ -18,7 +18,8 @@ class MemoryCase(unittest.TestCase):
         folder = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, folder)
         for name, path in (("MEMORY_DIR", folder), ("CHATS", os.path.join(folder, "chats.jsonl")),
-                           ("FACTS", os.path.join(folder, "facts.txt"))):
+                           ("FACTS", os.path.join(folder, "facts.txt")),
+                           ("ANNOUNCED", os.path.join(folder, "announced_emails.txt"))):
             patcher = patch.object(memory, name, path)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -99,6 +100,14 @@ class TestFacts(MemoryCase):
     def test_nothing_remembered_yet(self):
         self.assertEqual(memory.memory_answer("what do you know about me"),
                          "You haven't asked me to remember anything yet, Sir.")
+
+
+class TestAnnouncedEmails(MemoryCase):
+    def test_saved_ids_come_back(self):
+        self.assertEqual(memory.announced_emails(), set())
+        memory.save_announced_email("a")
+        memory.save_announced_email("b")
+        self.assertEqual(memory.announced_emails(), {"a", "b"})
 
 
 if __name__ == "__main__":

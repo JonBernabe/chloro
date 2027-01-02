@@ -428,7 +428,7 @@ class TestEmailMonitorWorker(unittest.TestCase):
     def test_updates_system_state(self):
         mock_gmail  = MagicMock()
         mock_sheets = MagicMock()
-        alerts = [{"sender": "recruiter@company.com"}]
+        alerts = [{"sender": "recruiter@company.com", "id": "a"}]
 
         with patch.object(M, "get_google_services", return_value=(mock_gmail, mock_sheets)):
             with patch.object(M, "check_job_emails", return_value=alerts):
@@ -456,7 +456,7 @@ class TestEmailMonitorWorker(unittest.TestCase):
 
         mock_gmail  = MagicMock()
         mock_sheets = MagicMock()
-        alerts = [{"sender": "jobs@company.com"}]
+        alerts = [{"sender": "jobs@company.com", "id": "a"}]
 
         with patch.object(M, "get_google_services", return_value=(mock_gmail, mock_sheets)):
             with patch.object(M, "check_job_emails", return_value=alerts):
@@ -469,6 +469,42 @@ class TestEmailMonitorWorker(unittest.TestCase):
                     t.join(timeout=2)
 
         self.assertEqual(spoken, [], "Should not announce while input is pending")
+
+    def scan_repeatedly(self, announced, while_running=lambda: None):
+        """Runs several quick scans that all find the same two unread emails; returns what was spoken and saved."""
+        spoken, saved = [], []
+        alerts = [{"sender": "hr@acme.com", "subject": "Interview", "id": "a"},
+                  {"sender": "hr@globex.com", "subject": "Offer", "id": "b"}]
+        with patch.object(M, "get_google_services", return_value=(MagicMock(), MagicMock())), \
+             patch.object(M, "check_job_emails", return_value=alerts) as scan, \
+             patch.object(M, "announced_emails", return_value=set(announced)), \
+             patch.object(M, "save_announced_email", side_effect=saved.append), \
+             patch.object(M, "_safe_speak", side_effect=spoken.append), \
+             patch.object(M, "EMAIL_POLL_INTERVAL", 0.01):
+            t = threading.Thread(target=M.email_monitor_worker, daemon=True)
+            t.start()
+            time.sleep(0.2)
+            while_running()
+            time.sleep(0.2)
+            M.shutdown_event.set()
+            t.join(timeout=2)
+            self.assertGreater(scan.call_count, 1)
+        return spoken, saved
+
+    def test_each_email_is_announced_once(self):
+        spoken, saved = self.scan_repeatedly(announced=[])
+        self.assertEqual(len(spoken), 2)
+        self.assertEqual(saved, ["a", "b"])
+
+    def test_emails_announced_before_a_restart_are_skipped(self):
+        spoken, saved = self.scan_repeatedly(announced=["a"])
+        self.assertEqual(saved, ["b"])
+        self.assertIn("globex", spoken[0])
+
+    def test_email_held_back_by_typing_is_announced_later(self):
+        M.text_input_queue.put("pending")
+        spoken, _ = self.scan_repeatedly(announced=[], while_running=M.text_input_queue.get_nowait)
+        self.assertEqual(len(spoken), 2)
 
 
 # ─────────────────────────────────────────────

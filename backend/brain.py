@@ -13,6 +13,7 @@ import win32gui
 import win32process
 from dotenv import load_dotenv
 
+from coder import code_answer
 from eye import get_snapshot_jpeg
 from media import POLITE, media_answer, process_path
 from memory import memory_answer, memory_context
@@ -64,6 +65,31 @@ SHELL_WINDOW_CLASSES = {"Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "W
 APP_ALIASES = {"vs code": "visual studio code", "vscode": "visual studio code"}
 
 # ─────────────────────────────────────────────
+# THINGS CHLORO CAN'T DO
+# ─────────────────────────────────────────────
+
+# Answered in code because the small model says "Sending the message, Sir" when nothing was sent
+CANT_SEND_RE = re.compile(POLITE + r"(?:send|message|text|email|dm|reply to|call (?!me\b|it\b|yourself\b))\b")
+CANT_CHANGE_RE = re.compile(
+    POLITE + r"(?:(?:un)?install\b|(?:delete|remove|move|rename)\b.*\b(?:apps?|applications?|programs?|files?|folders?|photos?|videos?)\b)")
+# A backup for requests the patterns above miss: a one-line reply that only claims an action
+FALSE_CLAIM_RE = re.compile(
+    r"(?:(?:certainly|okay|of course|right away|very well|yes)[,.]? )?(?:sir[,.]? )?(?:i(?:'m| am|'ve| have) )?"
+    r"(?:sending|sent|deleting|deleted|(?:un)?installing|(?:un)?installed|booking|booked|ordering|ordered|posting|posted|"
+    r"emailing|emailed|messaging|messaged|downloading|downloaded|scheduling|scheduled) "
+    r"(?:the|your|it|that|this|a|an)\b[^.!?]{0,80}[.!]?", re.IGNORECASE)
+
+
+def cant_do_answer(question: str) -> str | None:
+    """An honest no for actions Chloro has no code for."""
+    q = question.strip().lower()
+    if CANT_SEND_RE.match(q):
+        return "I can't send messages or make calls yet, Sir, so nothing was sent."
+    if CANT_CHANGE_RE.match(q):
+        return "I can't install, delete or move things on this PC yet, Sir, so nothing was changed."
+    return None
+
+# ─────────────────────────────────────────────
 # SYSTEM PROMPT
 # ─────────────────────────────────────────────
 
@@ -75,7 +101,7 @@ Answer whatever Sir asks, whether general knowledge, science, math, colors, codi
 
 Each message starts with a [SYSTEM METRICS] line with the current date and time and Sir's job-search numbers. Use the date and time when Sir asks for them. Use the job numbers only when Sir asks about emails, jobs, applications or interviews. Otherwise never mention that line.
 
-Chloro's own code opens any app installed on this PC, such as Spotify, Edge, Discord or Steam, when Sir says "open" with the app name, and closes it when Sir says "close" with the name. For Spotify, that code plays a song or artist Sir names, pauses, resumes, skips songs and says what is playing. It also turns the PC's volume up or down, sets it to a level, and mutes it. That code runs before a message reaches you and tells Sir the result itself. You cannot control apps, play music, see the screen, run commands or read email bodies, so never claim you did, are doing or will retry an action, and never make up error codes or technical reasons. If Sir says something didn't work, explain what Chloro can and can't do instead.
+Chloro's own code opens any app installed on this PC, such as Spotify, Edge, Discord or Steam, when Sir says "open" with the app name, and closes it when Sir says "close" with the name. For Spotify, that code plays a song or artist Sir names, pauses, resumes, skips songs and says what is playing. It also turns the PC's volume up or down, sets it to a level, and mutes it. When Sir asks for a script, function or coding problem, it writes the code and saves it to a file. That code runs before a message reaches you and tells Sir the result itself. You cannot control apps, play music, see the screen, run commands or read email bodies, so never claim you did, are doing or will retry an action, and never make up error codes or technical reasons. If Sir says something didn't work, explain what Chloro can and can't do instead.
 
 Your own knowledge stops in 2024 and you can't browse the web yourself. When a question needs fresh facts, Chloro's code fetches weather or Wikipedia and adds a [LIVE INFO] block to the message, and it reads news headlines to Sir itself. Answer from that block and trust it over your own memory. If Sir asks about weather, news, scores, prices or who holds an office now and there is no [LIVE INFO] block, reply with exactly: "I can't check live information, Sir. My knowledge stops in 2024."
 
@@ -241,6 +267,8 @@ def ask_model(question: str, history: list[dict], context: str) -> str:
     text = re.sub(r"\s*\[LIVE INFO[^\]]*\]", "", reply.get("message", {}).get("content", "")).strip()
     if not text:
         raise ChloroError("I didn't get a response, Sir. Please try again.")
+    if FALSE_CLAIM_RE.fullmatch(text):
+        return "I can't do that yet, Sir, so nothing was done."
 
     return text
 
@@ -251,14 +279,16 @@ def ask_model(question: str, history: list[dict], context: str) -> str:
 def ask_chloro(question: str, history: list[dict] = (), context: str = "") -> str:
     """
     Main entry point called by main.py.
-    1. Opens apps, controls Spotify and reads news headlines directly (no model call needed).
+    1. Writes code with Groq, opens apps, controls Spotify and reads news headlines without the local model.
     2. Falls through to the local model for everything else.
 
     `context` goes to the model on this turn only and is never stored in history.
     Raises ChloroError on failure.
     """
     # Memory first, so "remember to start the oven" is saved instead of looking for an app called oven
-    local_response = (memory_answer(question) or handle_local_action(question)
+    # Code next, so "write a script to open files" isn't taken as opening an app called files
+    local_response = (memory_answer(question) or code_answer(question)
+                      or cant_do_answer(question) or handle_local_action(question)
                       or media_answer(question) or news_answer(question)
                       or shell_answer(question))
     if local_response:

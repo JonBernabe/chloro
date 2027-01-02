@@ -69,6 +69,7 @@ def check_job_emails(gmail_service) -> list[dict]:
     Scans inbox for real recruiter/company responses.
     Filters out platform spam, promo emails, and automated digests.
     Returns list of dicts: {sender, subject, id}
+    Mail stays unread in Gmail; main.py remembers which alerts it has already announced.
     """
     query = "is:unread (application OR interview OR offer OR job OR status OR confirmation)"
 
@@ -113,16 +114,6 @@ def check_job_emails(gmail_service) -> list[dict]:
                     "subject" : subject,
                     "id"      : msg['id'],
                 })
-        return filtered_alerts
-
-    except Exception as e:
-        print(f"[GOOGLE AGENT ERROR — Gmail]: {e}")
-        return []
-
-# ─────────────────────────────────────────────
-# SHEETS — JOB APPLICATION STATUS READER
-# ─────────────────────────────────────────────
-
         return filtered_alerts
 
     except Exception as e:

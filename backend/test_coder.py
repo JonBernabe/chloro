@@ -47,5 +47,50 @@ class SaveCodeTest(unittest.TestCase):
                 coder.save_code("desktop", name, "x = 1")
 
 
+class CodeAnswerTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        places = {name: self.root / name for name in ("workspace", "desktop")}
+        patch.dict(coder.PLACES, places, clear=True).start()
+        self.ask = patch.object(coder, "ask_coder", return_value="x = 1").start()
+        self.addCleanup(patch.stopall)
+
+    def test_leetcode_problem_is_saved_to_the_workspace(self):
+        self.assertEqual(coder.code_answer("solve the two sum problem in leetcode"),
+                         "I've saved two_sum.py to your workspace, Sir. I haven't tested it.")
+        self.assertTrue((self.root / "workspace" / "two_sum.py").exists())
+
+    def test_place_and_language(self):
+        answer = coder.code_answer("Can you write a JavaScript function that adds numbers, and save it to my Desktop?")
+        self.assertIn("adds_numbers.js to your desktop", answer)
+        self.assertNotIn("esktop", self.ask.call_args.args[0])
+
+    def test_c_is_not_mistaken_for_python(self):
+        for question in ("write a C program that reverses a string", "write a program in C that reverses a string"):
+            with self.subTest(question=question):
+                self.assertIn(".c to your workspace", coder.code_answer(question))
+
+    def test_second_copy_gets_a_number(self):
+        coder.code_answer("solve two sum")
+        self.assertIn("two_sum_2.py", coder.code_answer("solve two sum"))
+
+    def test_unknown_place_writes_nothing(self):
+        self.assertIn("can't save to school", coder.code_answer("write a python script to sort photos and save it to my school folder"))
+        self.ask.assert_not_called()
+
+    def test_other_requests_are_left_alone(self):
+        for question in ("write an email to my boss", "solve 2x + 3 = 7", "make me laugh", "can you code?",
+                         "can you code in python?", "what is a python function?", "how much storage is left?"):
+            with self.subTest(question=question):
+                self.assertIsNone(coder.code_answer(question))
+        self.ask.assert_not_called()
+
+    def test_groq_errors_are_spoken(self):
+        self.ask.side_effect = coder.GroqError("no key")
+        self.assertIn("Groq key", coder.code_answer("solve two sum"))
+
+
 if __name__ == "__main__":
     unittest.main()

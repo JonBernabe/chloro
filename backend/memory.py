@@ -13,6 +13,7 @@ import time
 MEMORY_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "memory")
 CHATS = os.path.join(MEMORY_DIR, "chats.jsonl")
 FACTS = os.path.join(MEMORY_DIR, "facts.txt")
+ANNOUNCED = os.path.join(MEMORY_DIR, "announced_emails.txt")
 
 POLITE = r"^(?:(?:can|could|would) you |please |hey )*"
 REMEMBER_RE = re.compile(POLITE + r"remember (?:that )?(.+?)[.!]*$", re.IGNORECASE)
@@ -61,6 +62,24 @@ def save_turn(question: str, answer: str):
             # Each record starts a new line, so one cut short by a crash can't swallow the next
             f.write("\n" + json.dumps({"time": time.strftime("%Y-%m-%d %H:%M"), "user": question, "chloro": answer},
                                       ensure_ascii=False))
+    except OSError:
+        pass
+
+
+def announced_emails() -> set[str]:
+    """IDs of the job emails Chloro has already told Sir about."""
+    try:
+        with open(ANNOUNCED, encoding="utf-8") as f:
+            return set(f.read().split())
+    except OSError:
+        return set()
+
+
+def save_announced_email(email_id: str):
+    try:
+        os.makedirs(MEMORY_DIR, exist_ok=True)
+        with open(ANNOUNCED, "a", encoding="utf-8") as f:
+            f.write(email_id + "\n")
     except OSError:
         pass
 

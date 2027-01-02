@@ -111,6 +111,24 @@ class TestRequest(ModelCase):
         self.assertEqual(brain.ask_chloro("what's the news?"), "Here are the top headlines, Sir. Typhoon nears Luzon.")
         self.assertEqual(self.requests, [])
 
+    def test_code_is_written_without_the_local_model(self):
+        self.use_server()
+        with patch.object(brain, "code_answer", return_value="I've saved two_sum.py to your workspace, Sir."):
+            self.assertIn("two_sum.py", brain.ask_chloro("solve two sum"))
+        self.assertEqual(self.requests, [])
+
+    def test_never_claims_to_send_or_delete(self):
+        self.use_server()
+        for question in ('message ross on facebook this "game time"', "send it", "can you email my boss",
+                         "uninstall discord", "delete the files in my downloads"):
+            with self.subTest(question=question):
+                self.assertIn("I can't", brain.ask_chloro(question))
+        self.assertEqual(self.requests, [])
+
+    def test_false_claim_from_the_model_is_replaced(self):
+        self.use_server(body=reply("Sending the message to Ross on Facebook, Sir."))
+        self.assertIn("nothing was done", brain.ask_chloro("tell ross on facebook it's game time"))
+
     def test_returns_text(self):
         self.use_server(body=reply("  Hello, Sir.\n"))
         self.assertEqual(brain.ask_chloro("Hello"), "Hello, Sir.")
@@ -411,7 +429,7 @@ class TestEars(unittest.TestCase):
 
 
 class TestGmailScan(unittest.TestCase):
-    def test_whole_scan_marked_read_in_one_call(self):
+    def test_scan_finds_job_mail_and_leaves_it_unread(self):
         gmail = MagicMock()
         api = gmail.users.return_value.messages.return_value
         api.list.return_value.execute.return_value = {"messages": [{"id": "a"}, {"id": "b"}, {"id": "c"}]}
@@ -427,9 +445,8 @@ class TestGmailScan(unittest.TestCase):
         alerts = google_agent.check_job_emails(gmail)
 
         self.assertEqual([a["id"] for a in alerts], ["a"])
-        api.batchModify.assert_called_once_with(
-            userId="me", body={"ids": ["a", "b", "c"], "removeLabelIds": ["UNREAD"]},
-        )
+        api.batchModify.assert_not_called()
+        api.modify.assert_not_called()
 
     def test_failed_scan_leaves_mail_unread(self):
         gmail = MagicMock()
